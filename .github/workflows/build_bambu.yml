@@ -171,11 +171,22 @@ jobs:
         shell: cmd
         run: '"C:/Program Files/7-Zip/7z.exe" a -tzip BambuStudio_Windows_${{ env.ver }}_${{ inputs.arch }}_portable.zip ${{ github.workspace }}/install-dir'
 
-      # - name: Pack PDB
-      #   if: inputs.os == 'windows-latest'
-      #   working-directory: ${{ github.workspace }}/build/src/Release
-      #   shell: cmd
-      #   run: '"C:/Program Files/7-Zip/7z.exe" a -m0=lzma2 -mx9 Debug_PDB_${{ env.ver }}_for_developers_only.7z  *.pdb'
+      # Release builds already link with /DEBUG (src/CMakeLists.txt), so the PDBs exist;
+      # keep them as a separate artifact so crash offsets can be resolved.
+      - name: Pack PDB
+        if: inputs.os == 'windows-latest'
+        working-directory: ${{ github.workspace }}/build/src/Release
+        shell: cmd
+        run: '"C:/Program Files/7-Zip/7z.exe" a -m0=lzma2 -mx5 ${{ github.workspace }}/Debug_PDB_${{ env.ver }}_for_developers_only.7z *.pdb'
+
+      - name: Upload PDB
+        if: inputs.os == 'windows-latest'
+        uses: actions/upload-artifact@v6
+        with:
+          name: Debug_PDB_${{ env.ver }}_for_developers_only
+          path: ${{ github.workspace }}/Debug_PDB_${{ env.ver }}_for_developers_only.7z
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: Upload artifacts Win zip
         if: inputs.os == 'windows-latest'
