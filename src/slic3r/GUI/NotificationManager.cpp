@@ -2397,6 +2397,25 @@ void NotificationManager::remove_notification_of_type(const NotificationType typ
     }
 }
 
+std::vector<std::pair<int, std::string>> NotificationManager::get_active_warning_texts() const
+{
+    std::vector<std::pair<int, std::string>> texts;
+    for (const std::unique_ptr<PopNotification> &notification : m_pop_notifications) {
+        const NotificationData &data = notification->get_data();
+        if (data.level < NotificationLevel::WarningNotificationLevel)
+            continue;
+        if (notification->is_gray() || notification->get_state() == PopNotification::EState::ClosePending ||
+            notification->get_state() == PopNotification::EState::Finished)
+            continue;
+        std::string text = data.text1;
+        if (!data.text2.empty())
+            text += text.empty() ? data.text2 : " " + data.text2;
+        if (!text.empty())
+            texts.emplace_back(static_cast<int>(data.level), text);
+    }
+    return texts;
+}
+
 std::vector<std::string> NotificationManager::get_active_error_texts() const
 {
     std::vector<std::string> texts;

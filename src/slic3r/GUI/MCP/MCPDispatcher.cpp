@@ -1,4 +1,5 @@
 #include "MCPDispatcher.hpp"
+#include "MCPTools.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -870,6 +871,8 @@ static nlohmann::json build_tool_definitions()
         {"inputSchema", no_args}
     });
 
+    MCPTools::append_tool_definitions(tools);
+
     // handle_tools_call() refuses arguments that are not listed.
     for (nlohmann::json& tool : tools)
         tool["inputSchema"]["additionalProperties"] = false;
@@ -934,8 +937,9 @@ nlohmann::json MCPDispatcher::handle_tools_call(const nlohmann::json& params, co
         {"load_model", &MCPDispatcher::tool_load_model},
         {"clear_plate", &MCPDispatcher::tool_clear_plate},
     };
-    const auto tool = tools.find(tool_name);
-    if (tool == tools.end())
+    const auto     tool    = tools.find(tool_name);
+    const ToolFn   tool_fn = tool != tools.end() ? tool->second : MCPTools::find_tool(tool_name);
+    if (tool_fn == nullptr)
         return make_error(id, -32602, "Unknown tool: " + tool_name);
     const std::string argument_error = unknown_argument_error(tool_name, args);
     if (!argument_error.empty())
@@ -971,11 +975,19 @@ nlohmann::json MCPDispatcher::handle_tools_call(const nlohmann::json& params, co
 
     BOOST_LOG_TRIVIAL(info) << "[MCP] tools/call " << tool_name;
     try {
-        nlohmann::json tool_res = tool->second(args);
+        nlohmann::json tool_res = tool_fn(args);
         if (!suppressed_dialogs.empty() && tool_res.is_object())
             tool_res["dialogs_answered_no"] = suppressed_dialogs;
         const bool is_error = tool_res.is_object() && tool_res.contains("error");
-        return make_response(id, make_tool_result(dump_pretty(tool_res), is_error));
+        std::string image;
+        if (tool_res.is_object() && tool_res.contains(MCPTools::IMAGE_KEY)) {
+            image = tool_res[MCPTools::IMAGE_KEY].get<std::string>();
+            tool_res.erase(MCPTools::IMAGE_KEY);
+        }
+        nlohmann::json result = make_tool_result(dump_pretty(tool_res), is_error);
+        if (!image.empty())
+            result["content"].push_back({{"type", "image"}, {"data", image}, {"mimeType", "image/png"}});
+        return make_response(id, result);
     } catch (const std::exception& e) {
         return make_response(id, make_tool_result("Error executing tool " + tool_name + ": " + e.what(), true));
     }
@@ -1471,6 +1483,10 @@ nlohmann::json MCPDispatcher::tool_slice_project(const nlohmann::json& /*args*/)
         const nlohmann::json errors = active_error_texts(plater);
         if (!errors.empty())
             res["errors"] = errors;
+        const nlohmann::json problems = MCPTools::plate_problems(plater->get_partplate_list().get_curr_plate_index());
+        if (!problems.empty())
+            res["problems"] = problems;
+        res["hint"] = "get_warnings lists everything Bambu Studio warns about for this plate.";
         return res;
     }
 

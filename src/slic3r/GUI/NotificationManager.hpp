@@ -357,6 +357,8 @@ public:
     bool has_notification_of_type(const NotificationType type);
     // Texts of the validation and slicing errors currently shown (stale, grayed-out ones excluded).
     std::vector<std::string> get_active_error_texts() const;
+    // Warnings and errors currently shown (not greyed out or closing), as notification level and text.
+    std::vector<std::pair<int, std::string>> get_active_warning_texts() const;
     void clear_all();
 	// Hides warnings in G-code preview. Should be called from plater only when 3d view/ preview is changed
     void set_canvas_type(ECanvasType t_canvas_type);

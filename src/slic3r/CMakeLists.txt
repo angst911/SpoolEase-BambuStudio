@@ -480,6 +480,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/HttpServer.cpp
     GUI/TicketLoginGuard.hpp
     GUI/MCP/MCPServer.hpp
+    GUI/MCP/MCPTools.cpp
+    GUI/MCP/MCPTools.hpp
     GUI/MCP/MCPServer.cpp
     GUI/MCP/MCPDispatcher.hpp
     GUI/MCP/MCPDispatcher.cpp
