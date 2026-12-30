@@ -4,6 +4,7 @@ on:
   push:
     branches:
      - master
+     - spoolease-mcp
     paths:
      - 'deps/**'
      - 'src/**'
