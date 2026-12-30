@@ -115,6 +115,18 @@ int resolve_object(const json& args, std::string& err)
     const Model& model = plater()->model();
     int          idx   = -1;
     std::string  name;
+    long long oid = 0;
+    if (const auto it = args.find("object_id"); it != args.end()) {
+        if (!it->is_number_integer() || (oid = it->get<long long>()) <= 0) {
+            err = "object_id must be a positive integer, as in list_objects.";
+            return -1;
+        }
+        for (size_t i = 0; i < model.objects.size(); ++i)
+            if ((long long) model.objects[i]->id().id == oid)
+                return int(i);
+        err = "No object has id " + std::to_string(oid) + " (it may have been deleted). Call list_objects.";
+        return -1;
+    }
     if (arg_int(args, "object_index", idx)) {
         if (idx < 0 || idx >= int(model.objects.size())) {
             err = "Object " + std::to_string(idx) + " does not exist. Objects are 0 to " + std::to_string(int(model.objects.size()) - 1) + ".";
@@ -136,7 +148,7 @@ int resolve_object(const json& args, std::string& err)
             err = "No object is named '" + name + "'.";
         return found;
     }
-    err = "Give object_index or object_name.";
+    err = "Give object_id, object_index or object_name.";
     return -1;
 }
 
@@ -218,7 +230,7 @@ int object_extruder(const ModelObject* obj)
 json object_json(int idx)
 {
     const ModelObject* obj  = plater()->model().objects[idx];
-    json               j    = {{"index", idx}, {"name", obj->name}, {"plate_index", object_plate(idx)}};
+    json               j    = {{"id", (long long) obj->id().id}, {"index", idx}, {"name", obj->name}, {"plate_index", object_plate(idx)}};
     j["size_mm"]            = size_json(obj->instance_bounding_box(0).size());
     j["parts"]              = obj->volumes.size();
     j["filament"]           = object_extruder(obj);
@@ -346,7 +358,11 @@ bool to_config_text(const json& v, std::string& out)
 bool in_range(const ConfigOption* opt, const ConfigOptionDef* def)
 {
     switch (opt->type()) {
-    case coFloat: case coInt: case coPercent: {
+    case coInt: {
+        const double v = double(opt->getInt());
+        return v >= def->min && v <= def->max;
+    }
+    case coFloat: case coPercent: {
         const double v = opt->getFloat();
         return v >= def->min && v <= def->max;
     }
@@ -485,12 +501,47 @@ json tool_delete_plate(const json& args)
         return error(err);
     if (plates().get_plate_count() <= 1)
         return error("The last plate cannot be deleted.");
-    const size_t objects = plates().get_plate(idx)->get_objects_on_this_plate().size();
-    if (objects > 0 && !arg_bool(args, "delete_objects", false))
-        return error("Plate " + std::to_string(idx) + " has " + std::to_string(objects) +
+    if (!plater()->get_ui_job_worker().is_idle())
+        return error("Bambu Studio is running a job (arranging?). Retry when list_plates no longer shows 'busy'.");
+
+    // Objects with an instance on this plate. Bambu Studio's own plate delete moves them to "no plate";
+    // here they are deleted (delete_objects) or the call is refused, so nothing is left on no plate.
+    Model&           model = plater()->model();
+    std::vector<int> on_plate;
+    json             spanning = json::array();
+    for (int i = 0; i < int(model.objects.size()); ++i) {
+        bool here = false, elsewhere = false;
+        for (int k = 0; k < int(model.objects[i]->instances.size()); ++k)
+            (plates().find_instance_belongs(i, k) == idx ? here : elsewhere) = true;
+        if (here) {
+            on_plate.push_back(i);
+            if (elsewhere) spanning.push_back(model.objects[i]->name);
+        }
+    }
+    if (!spanning.empty())
+        return {{"error", "Some objects on this plate also have instances on other plates. Move or delete them first."},
+                {"objects", spanning}};
+    if (!on_plate.empty() && !arg_bool(args, "delete_objects", false))
+        return error("Plate " + std::to_string(idx) + " has " + std::to_string(on_plate.size()) +
                      " object(s), which would be deleted with it. Move them first, or pass delete_objects: true.");
-    plater()->delete_plate(idx);
-    return {{"deleted_plate", idx}, {"objects_deleted", objects}, {"plates", plates().get_plate_count()}};
+
+    json deleted = json::array();
+    {
+        Plater::TakeSnapshot snapshot(plater(), "Delete plate (MCP)");
+        for (auto it = on_plate.rbegin(); it != on_plate.rend(); ++it) {
+            const std::string name = model.objects[*it]->name;
+            if (!plater()->delete_object_from_model(size_t(*it)))
+                return {{"error", "Bambu Studio did not delete object '" + name + "'; the plate was kept."}, {"objects_deleted", deleted}};
+            deleted.push_back(name);
+        }
+        if (!plates().get_plate(idx)->get_objects_on_this_plate().empty())
+            return {{"error", "Objects are still on the plate after deleting them; the plate was kept."}, {"objects_deleted", deleted}};
+        plater()->delete_plate(idx);
+    }
+    json res = {{"deleted_plate", idx}, {"objects_deleted", deleted}, {"plates", plates().get_plate_count()}};
+    if (!deleted.empty())
+        res["note"] = "Object indexes have shifted; use the object ids from list_objects.";
+    return res;
 }
 
 json tool_move_object(const json& args)
@@ -529,7 +580,8 @@ json tool_move_object(const json& args)
         plater()->set_prepare_state(Job::PREPARE_STATE_MENU);
         plater()->arrange();
         res["arranging_plate"] = target;
-        res["note"] = "Arranging runs in the background; list_plates shows 'busy' until it is done.";
+        res["note"] = "Arranging runs in the background; list_plates shows 'busy' until it is done. Arranging can change object "
+                      "indexes; refer to objects by id.";
     }
     return res;
 }
@@ -896,7 +948,14 @@ json tool_set_object_settings(const json& args)
                 errors[key] = "invalid value '" + text.substr(0, 64) + "'." + allowed;
                 continue;
             }
-            if (!in_range(probe.option(key), def)) {
+            bool ok_range = false;
+            try {
+                ok_range = in_range(probe.option(key), def);
+            } catch (const std::exception& e) {
+                errors[key] = std::string("could not check the value: ") + e.what();
+                continue;
+            }
+            if (!ok_range) {
                 errors[key] = "out of range (" + std::to_string(def->min) + " to " + std::to_string(def->max) + ")";
                 continue;
             }
@@ -1111,6 +1170,8 @@ json schema(json properties, std::vector<std::string> required = {})
 const json k_plate = {{"type", "integer"}, {"minimum", 0}, {"description", "Plate index (0-based). Default: the current plate."}};
 const json k_object_index = {{"type", "integer"}, {"minimum", 0}, {"description", "Object index (0-based), as in list_objects."}};
 const json k_object_name = {{"type", "string"}, {"description", "Alternative to object_index (exact name)."}};
+const json k_object_id = {{"type", "integer"}, {"minimum", 1}, {"description", "Stable object id from list_objects. Preferred: unlike "
+                                                                              "the index, it does not change when objects are added, deleted or arranged."}};
 const json k_overwrite = {{"type", "boolean"}, {"description", "Replace an existing file. Default false."}};
 
 struct ToolEntry
@@ -1155,22 +1216,23 @@ void append_tool_definitions(json& tools)
 
     add("list_plates", "Lists the plates: objects on each, whether it has a valid slice, name and lock state, plus the current plate "
                        "and how many objects are on no plate. Shows 'busy' while Bambu Studio is arranging.", none);
-    add("list_objects", "Compact list of objects: index, name, plate (-1 = on no plate), size in mm, parts, filament slot "
+    add("list_objects", "Compact list of objects: id (stable; prefer it), index (changes when objects are added, deleted or arranged), name, plate (-1 = on no plate), size in mm, parts, filament slot "
                         "(0 = inherited) and how many settings the object overrides. Filter by plate_index.",
         schema({{"plate_index", {{"type", "integer"}, {"minimum", -1}, {"description", "Only objects on this plate (-1 = on no plate)."}}}}));
     add("select_plate", "Makes a plate the current one, as clicking it does. slice_project, get_slice_status and the GUI then work on it.",
         schema({{"plate_index", k_plate}}, {"plate_index"}));
     add("add_plate", "Adds an empty plate at the end. Undoable.", none);
-    add("delete_plate", "Deletes a plate. Refused when it holds objects unless delete_objects is true; those objects are deleted with it.",
+    add("delete_plate", "Deletes a plate. Refused when it holds objects unless delete_objects is true; those objects are deleted with "
+                        "it (one undo step). Refused while a job such as arranging runs.",
         schema({{"plate_index", k_plate}, {"delete_objects", {{"type", "boolean"}}}}, {"plate_index"}));
     add("move_object", "Moves an object (all its instances) onto a plate, then arranges that plate unless arrange is false. Undoable.",
-        schema({{"object_index", k_object_index}, {"object_name", k_object_name}, {"plate_index", k_plate},
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name}, {"plate_index", k_plate},
                 {"arrange", {{"type", "boolean"}, {"description", "Arrange the target plate afterwards. Default true."}}}},
                {"plate_index"}));
     add("delete_object", "Deletes one object. Undoable. Indexes of later objects shift down by one.",
-        schema({{"object_index", k_object_index}, {"object_name", k_object_name}}));
-    add("arrange", "Arranges objects like the Arrange button. scope 'all' (default) spreads every unlocked object over the plates and "
-                   "adds plates when needed; 'plate' arranges one plate. Runs in the background: check list_plates for 'busy'.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name}}));
+    add("arrange", "Arranges objects like the Arrange button. scope 'all' (default) re-packs every unlocked object across the plates: "
+                   "it may fill fewer plates and remove emptied ones, or add plates; 'plate' arranges one plate. Runs in the background: check list_plates for 'busy'.",
         schema({{"scope", {{"type", "string"}, {"enum", {"all", "plate"}}}}, {"plate_index", k_plate}}));
     add("get_slice_result", "Results of a sliced plate: print time, layers, total grams, grams and meters per filament slot (split into "
                             "model, support, prime tower and flush), grams by feature (walls, infill, gap fill, support...), filament "
@@ -1197,16 +1259,18 @@ void append_tool_definitions(json& tools)
                {"type", "name"}));
     add("get_object_settings", "Settings one object (or one of its parts, by volume_index) overrides, with the process value next to each, "
                                "and the object's parts with their type (part, modifier, negative_volume, support_blocker, support_enforcer).",
-        schema({{"object_index", k_object_index}, {"object_name", k_object_name}, {"volume_index", {{"type", "integer"}, {"minimum", 0}}}}));
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name}, {"volume_index", {{"type", "integer"}, {"minimum", 0}}}}));
     add("set_object_settings", "Overrides process settings for one object or one part (modifiers included), like the object list's "
                                "settings: walls, infill, top/bottom layers, supports, speeds and other per-object keys. remove lists keys "
                                "that go back to the process value. Values are checked per key; rejected ones are listed under errors. Undoable.",
-        schema({{"object_index", k_object_index}, {"object_name", k_object_name},
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
                 {"volume_index", {{"type", "integer"}, {"minimum", 0}, {"description", "Part within the object; omit for the whole object."}}},
                 {"params", {{"type", "object"}, {"description", "e.g. {\"wall_loops\": 4, \"sparse_infill_density\": \"30%\", \"enable_support\": true}"}}},
                 {"remove", {{"type", "array"}, {"items", {{"type", "string"}}}}}}));
     add("open_project", "Opens a .3mf project with its plates, per-plate settings and presets, as File > Open Project does. Refused while "
-                        "there are unsaved changes unless discard_unsaved is true; ask the user before discarding.",
+                        "there are unsaved changes unless discard_unsaved is true; ask the user before discarding. Prompts are answered "
+                        "'no' and listed. A 'Modified G-codes' or 'Customized Preset' prompt is only a warning: the project's custom "
+                        "G-code is loaded anyway, so tell the user about it.",
         schema({{"file_path", {{"type", "string"}, {"description", "Absolute path to a local .3mf."}}},
                 {"discard_unsaved", {{"type", "boolean"}}}},
                {"file_path"}));
