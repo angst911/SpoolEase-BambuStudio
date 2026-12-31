@@ -801,8 +801,16 @@ json tool_list_presets(const json& args)
         json j = {{"name", p.name}, {"kind", p.is_system ? "system" : p.is_project_embedded ? "project" : "user"}};
         if (type == "filament" && p.config.has("filament_type"))
             j["filament_type"] = p.config.opt_string("filament_type", 0u);
-        if (!p.is_compatible)
+        if (!p.is_compatible) {
             j["compatible"] = false;
+            // Why: the printers it is limited to, or its condition, against the selected printer.
+            if (const auto* cp = p.config.option<ConfigOptionStrings>("compatible_printers"); cp && !cp->values.empty())
+                j["compatible_printers"] = cp->values;
+            if (p.config.has("compatible_printers_condition") && !p.config.opt_string("compatible_printers_condition").empty())
+                j["compatible_printers_condition"] = p.config.opt_string("compatible_printers_condition");
+            if (!p.inherits().empty())
+                j["inherits"] = p.inherits();
+        }
         out.push_back(j);
     }
     json res = {{"type", type}, {"presets", out}, {"matched", matched}, {"selected", preset_names(bundle)}};
@@ -1116,9 +1124,15 @@ json tool_open_project(const json& args)
                 {"selected", selected}};
     // Presets the project asked for that Bambu Studio could not use (missing, or not compatible
     // with the printer) and replaced with another one.
-    json replaced = json::array();
-    auto check = [&replaced](const std::string& what, const json& want, const std::string& got) {
-        if (want.is_string() && !want.get<std::string>().empty() && want.get<std::string>() != got)
+    json replaced = json::array(), from_file = json::array();
+    auto check = [&replaced, &from_file](const std::string& what, const json& want, const std::string& got) {
+        if (!want.is_string() || want.get<std::string>().empty() || want.get<std::string>() == got)
+            return;
+        const std::string& w = want.get_ref<const std::string&>();
+        // "Name(project.3mf)" is the project's own embedded copy of that preset, not a different one.
+        if (got.size() > w.size() && got.compare(0, w.size(), w) == 0 && got[w.size()] == '(')
+            from_file.push_back({{"preset", what}, {"name", w}, {"selected", got}});
+        else
             replaced.push_back({{"preset", what}, {"in_project", want}, {"selected", got}});
     };
     if (requested.is_object()) {
@@ -1128,11 +1142,40 @@ json tool_open_project(const json& args)
         for (size_t i = 0; i < fil.size() && i < selected["filaments"].size(); ++i)
             check("filament slot " + std::to_string(i + 1), fil[i], selected["filaments"][i]["preset"].get<std::string>());
     }
+    // Selected presets Bambu Studio itself marks as not compatible with the selected printer.
+    json incompatible = json::array();
+    {
+        PresetBundle& bundle = *wxGetApp().preset_bundle;
+        auto flag = [&incompatible](const std::string& what, const Preset* pr) {
+            if (pr && !pr->is_compatible) {
+                json j = {{"preset", what}, {"name", pr->name}};
+                if (const auto* cp = pr->config.option<ConfigOptionStrings>("compatible_printers"); cp && !cp->values.empty())
+                    j["compatible_printers"] = cp->values;
+                incompatible.push_back(j);
+            }
+        };
+        flag("process", &bundle.prints.get_selected_preset());
+        for (size_t i = 0; i < bundle.filament_presets.size(); ++i)
+            flag("filament slot " + std::to_string(i + 1), bundle.filaments.find_preset(bundle.filament_presets[i]));
+    }
+    json warnings = json::array();
     if (!replaced.empty()) {
         res["replaced_presets"] = replaced;
-        res["warning"] = "Some presets in the project were replaced, usually because they are missing or not compatible with "
-                         "the selected printer. Check them before slicing (select_preset).";
+        warnings.push_back("Some presets the project asked for are not installed and were replaced by others. Check them before "
+                           "slicing (select_preset).");
     }
+    if (!from_file.empty()) {
+        res["presets_from_project_file"] = from_file;
+        warnings.push_back("Some presets are not installed and were loaded from the project file's own copy (shown with the file "
+                           "name in brackets).");
+    }
+    if (!incompatible.empty()) {
+        res["incompatible_presets"] = incompatible;
+        warnings.push_back("Some selected presets are not compatible with the selected printer (see compatible_printers). Slicing "
+                           "with them may give wrong results; pick a compatible preset with list_presets/select_preset.");
+    }
+    if (!warnings.empty())
+        res["warnings"] = warnings;
     int off_plate = 0;
     for (size_t i = 0; i < p->model().objects.size(); ++i)
         if (object_plate(int(i)) < 0)
@@ -1854,8 +1897,10 @@ json tool_add_hole(const json& args)
         res["instance"] = inst;
     if (!warnings.empty())
         res["warnings"] = warnings;
-    res["note"] = "Holes are negative parts, cut out when slicing. render_plate shows only solid parts, so check holes in a slice "
-                  "(get_slice_result, or the preview); undo removes them.";
+    if (!res.contains("notes"))
+        res["notes"] = json::array();
+    res["notes"].push_back("Holes are negative parts, cut out when slicing. render_plate shows only solid parts, so check holes in "
+                           "a slice (get_slice_result, or the preview); undo removes them.");
     return res;
 }
 
