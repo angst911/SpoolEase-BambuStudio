@@ -1299,7 +1299,31 @@ TriangleMesh frustum(double r0, double r1, double h)
 }
 
 
-const Transform3d& instance_matrix(const ModelObject* obj) { return obj->instances.front()->get_matrix(); }
+const Transform3d& instance_matrix(const ModelObject* obj, int inst = 0) { return obj->instances[size_t(inst)]->get_matrix(); }
+
+// The instance whose bounding box contains `p` (with a 1 mm margin), or the first instance.
+int instance_at(const ModelObject* obj, const Vec3d& p)
+{
+    for (size_t k = 0; k < obj->instances.size(); ++k) {
+        BoundingBoxf3 bb = obj->instance_bounding_box(k);
+        bb.min -= Vec3d::Ones();
+        bb.max += Vec3d::Ones();
+        if (bb.contains(p))
+            return int(k);
+    }
+    return 0;
+}
+
+// Volumes in their current order, to tell whether adding or retyping a part renumbered others.
+std::vector<const ModelVolume*> volume_order(const ModelObject* obj) { return {obj->volumes.begin(), obj->volumes.end()}; }
+
+bool others_renumbered(const ModelObject* obj, const std::vector<const ModelVolume*>& before)
+{
+    for (size_t i = 0; i < before.size(); ++i)
+        if (i >= obj->volumes.size() || obj->volumes[i] != before[i])
+            return true;
+    return false;
+}
 
 json part_json(const ModelObject* obj, size_t i)
 {
@@ -1342,17 +1366,19 @@ struct RayHit
     bool   enters;
 };
 
-std::vector<RayHit> cast_line(const ModelObject* obj, const Vec3d& point, const Vec3d& dir)
+std::vector<RayHit> cast_line(const ModelObject* obj, const Vec3d& point, const Vec3d& dir, int inst = 0)
 {
-    const BoundingBoxf3 bb     = obj->instance_bounding_box(0);
+    const BoundingBoxf3 bb     = obj->instance_bounding_box(size_t(inst));
     const double        reach  = bb.size().norm() + 10.;
     const Vec3d         origin = point - dir * reach;
     std::vector<RayHit> hits;
     for (const ModelVolume* v : obj->volumes) {
         if (!v->is_model_part())
             continue;
-        const Transform3d           m   = instance_matrix(obj) * v->get_matrix();
+        const Transform3d           m   = instance_matrix(obj, inst) * v->get_matrix();
         const indexed_triangle_set& its = v->mesh().its;
+        // A mirroring transform turns the triangles' winding around; flip normals back.
+        const double flip = m.linear().determinant() < 0. ? -1. : 1.;
         for (const stl_triangle_vertex_indices& f : its.indices) {
             const Vec3d a = m * its.vertices[f[0]].cast<double>();
             const Vec3d b = m * its.vertices[f[1]].cast<double>();
@@ -1373,7 +1399,7 @@ std::vector<RayHit> cast_line(const ModelObject* obj, const Vec3d& point, const 
             const double t = e2.dot(q) / det;
             if (t <= 0.)
                 continue;
-            Vec3d n = e1.cross(e2);
+            Vec3d n = flip * e1.cross(e2);
             if (n.norm() < 1e-12)
                 continue;
             n.normalize();
@@ -1391,25 +1417,31 @@ std::vector<RayHit> cast_line(const ModelObject* obj, const Vec3d& point, const 
 
 // True when the line through p along dir runs through solid from the surface (within 1 mm of p)
 // to at least `depth` below it.
-bool solid_along(const ModelObject* obj, const Vec3d& p, const Vec3d& dir, double depth)
+// A line that is already inside solid at the surface (material beside the hole rises above it)
+// counts as solid too.
+bool solid_along(const ModelObject* obj, const Vec3d& p, const Vec3d& dir, double depth, int inst = 0)
 {
-    const std::vector<RayHit> hits = cast_line(obj, p, dir);
-    for (size_t i = 0; i < hits.size(); ++i)
-        if (hits[i].enters && hits[i].t >= -1.0 && hits[i].t <= 1.0) {
-            for (size_t j = i + 1; j < hits.size(); ++j)
-                if (!hits[j].enters)
-                    return hits[j].t >= depth - 0.01;
+    const std::vector<RayHit> hits = cast_line(obj, p, dir, inst);
+    for (size_t i = 0; i < hits.size(); ++i) {
+        if (!hits[i].enters || hits[i].t > 1.0)
+            continue;
+        size_t j = i + 1;
+        while (j < hits.size() && hits[j].enters) ++j;
+        if (j == hits.size())
             return false;
-        }
+        if (hits[j].t >= depth - 0.01)
+            return true;
+        i = j;
+    }
     return false;
 }
 
 // Adds `mesh` (already centred on the origin, in mm) to the object as `type`, with its world
 // pose given by `world` (rotation and translation). Returns the new volume (not yet re-sorted).
-ModelVolume* add_world_volume(ModelObject* obj, TriangleMesh&& mesh, ModelVolumeType type, const Transform3d& world, const std::string& name)
+ModelVolume* add_world_volume(ModelObject* obj, TriangleMesh&& mesh, ModelVolumeType type, const Transform3d& world, const std::string& name, int inst = 0)
 {
     ModelVolume* v = obj->add_volume(std::move(mesh), type, false);
-    v->set_transformation(Geometry::Transformation(instance_matrix(obj).inverse() * world));
+    v->set_transformation(Geometry::Transformation(instance_matrix(obj, inst).inverse() * world));
     v->name = name;
     int extruder_id = 0;
     if (type == ModelVolumeType::MODEL_PART && obj->config.has("extruder"))
@@ -1507,8 +1539,11 @@ json tool_add_part(const json& args)
     Vec3d size = Vec3d::Zero();
     if (!arg_vec3(args, "size", size)) {
         double d = 0., h = 0.;
-        if (arg_number(args, "diameter", d) && arg_number(args, "height", h))
+        const bool has_d = arg_number(args, "diameter", d);
+        if (has_d && arg_number(args, "height", h))
             size = Vec3d(d, d, h);
+        else if (has_d && shape == "sphere")
+            size = Vec3d(d, d, d);
         else
             return error("Give size [x, y, z] in mm (for a cylinder or cone: [diameter, diameter, height]), or diameter and height.");
     }
@@ -1516,6 +1551,7 @@ json tool_add_part(const json& args)
         return error("size must be positive (mm).");
     Vec3d center = obb.center();
     arg_vec3(args, "center", center);
+    const int inst = instance_at(obj, center);
 
     Transform3d world;
     Vec3d axis, rot = Vec3d::Zero();
@@ -1548,9 +1584,10 @@ json tool_add_part(const json& args)
     }
 
     std::vector<int> idxs;
+    const auto       order_before = volume_order(obj);
     {
         Plater::TakeSnapshot snapshot(plater(), "Add " + type_s + " (MCP)");
-        ModelVolume* v = add_world_volume(obj, std::move(mesh), type, world, name);
+        ModelVolume* v = add_world_volume(obj, std::move(mesh), type, world, name, inst);
         if (!staged.empty())
             v->config.assign_config(staged);
         idxs = refresh_parts(obj_idx, {v});
@@ -1558,8 +1595,14 @@ json tool_add_part(const json& args)
     json res = {{"object", object_json(obj_idx)}, {"part", part_json(obj, size_t(idxs.front()))}};
     if (!applied.empty())
         res["settings"] = applied;
+    json notes = json::array();
+    if (others_renumbered(obj, order_before))
+        notes.push_back("Other parts' volume_index values changed (parts are sorted by type); call get_object_settings.");
     if (obj->instances.size() > 1)
-        res["note"] = "The object has several instances; the part was placed relative to the first and appears in all of them.";
+        notes.push_back("The object has several instances; the part was placed relative to instance " + std::to_string(inst) +
+                        " and appears in all of them.");
+    if (!notes.empty())
+        res["notes"] = notes;
     return res;
 }
 
@@ -1572,12 +1615,18 @@ json tool_find_surface(const json& args)
     const ModelObject* obj = plater()->model().objects[obj_idx];
     if (obj->instances.empty())
         return error("The object has no instances.");
-    const BoundingBoxf3 bb = obj->instance_bounding_box(0);
-    Vec3d point = bb.center(), dir = -Vec3d::UnitZ();
-    arg_vec3(args, "point", point);
+    int inst = 0;
+    const bool has_inst = arg_int(args, "instance", inst);
+    if (has_inst && (inst < 0 || inst >= int(obj->instances.size())))
+        return error("instance must be 0 to " + std::to_string(int(obj->instances.size()) - 1) + ".");
+    Vec3d point = obj->instance_bounding_box(size_t(inst)).center(), dir = -Vec3d::UnitZ();
+    const bool has_point = arg_vec3(args, "point", point);
     arg_direction(args, "direction", dir);
+    if (has_point && !has_inst)
+        inst = instance_at(obj, point);
+    const BoundingBoxf3 bb = obj->instance_bounding_box(size_t(inst));
 
-    const std::vector<RayHit> hits = cast_line(obj, point, dir);
+    const std::vector<RayHit> hits = cast_line(obj, point, dir, inst);
     json list = json::array(), solid = json::array();
     for (size_t i = 0; i < hits.size() && i < 64; ++i)
         list.push_back({{"position_mm", vec_json(hits[i].pos)}, {"normal", vec_json(hits[i].normal)},
@@ -1587,6 +1636,7 @@ json tool_find_surface(const json& args)
             solid.push_back({{"from_mm", vec_json(hits[i].pos)}, {"to_mm", vec_json(hits[i + 1].pos)},
                              {"thickness_mm", round2(hits[i + 1].t - hits[i].t)}});
     json res = {{"object", object_json(obj_idx)},
+                {"instance", inst},
                 {"bounding_box", {{"min_mm", vec_json(bb.min)}, {"max_mm", vec_json(bb.max)}}},
                 {"line", {{"point_mm", vec_json(point)}, {"direction", vec_json(dir)}}},
                 {"hits", list},
@@ -1622,19 +1672,28 @@ json tool_add_hole(const json& args)
     if (shape != "round" && shape != "hex")
         return error("shape must be round or hex.");
 
-    // Where the solid starts and ends along the hole's axis.
-    const std::vector<RayHit> hits = cast_line(obj, pos, dir);
+    // Where the solid starts and ends along the hole's axis, on the instance whose surface is at pos.
+    std::vector<RayHit> hits;
     double entry = std::numeric_limits<double>::quiet_NaN(), exit = entry;
-    for (size_t i = 0; i < hits.size(); ++i)
-        if (hits[i].enters && hits[i].t > -1.0) {
-            entry = hits[i].t;
-            for (size_t j = i + 1; j < hits.size(); ++j)
-                if (!hits[j].enters) { exit = hits[j].t; break; }
-            break;
-        }
-    if (std::isnan(entry) || std::abs(entry) > 1.0)
-        return error("position is not on the object's surface along direction (no surface within 1 mm). Use find_surface "
-                     "to get a surface point, and direction pointing into the part.");
+    int    inst  = -1;
+    for (int k = 0; k < int(obj->instances.size()) && inst < 0; ++k) {
+        std::vector<RayHit> h = cast_line(obj, pos, dir, k);
+        for (size_t i = 0; i < h.size(); ++i)
+            if (h[i].enters && h[i].t > -1.0) {
+                if (std::abs(h[i].t) <= 1.0) {
+                    inst  = k;
+                    entry = h[i].t;
+                    for (size_t j = i + 1; j < h.size(); ++j)
+                        if (!h[j].enters) { exit = h[j].t; break; }
+                    hits = std::move(h);
+                }
+                break;
+            }
+    }
+    if (inst < 0)
+        return error("position is not on the surface of " + std::string(obj->instances.size() > 1 ? "any instance of " : "") +
+                     "the object along direction (no surface within 1 mm). Use find_surface to get a surface point, and "
+                     "direction pointing into the part.");
 
     const bool through = arg_bool(args, "through", false);
     double depth = 0.;
@@ -1651,16 +1710,19 @@ json tool_add_hole(const json& args)
     if (const auto cb = args.find("counterbore"); cb != args.end() && !cb->is_null()) {
         if (!cb->is_object() || !arg_number(*cb, "diameter", cb_d) || !arg_number(*cb, "depth", cb_depth) || cb_d <= d || cb_depth <= 0.)
             return error("counterbore must be {diameter, depth} with diameter larger than the hole.");
-        if (cb_depth >= depth)
-            return error("The counterbore (" + mm(cb_depth) + " mm) must be shallower than the hole (" + mm(depth) + " mm).");
+        const double limit = through && !std::isnan(exit) ? exit : depth;
+        if (cb_depth >= limit)
+            return error("The counterbore (" + mm(cb_depth) + " mm) must be shallower than the " +
+                         (through ? "part here (" : "hole (") + mm(limit) + " mm), or it leaves nothing for the head to sit on.");
     }
     if (const auto cs = args.find("countersink"); cs != args.end() && !cs->is_null()) {
         if (!cs->is_object() || !arg_number(*cs, "diameter", cs_d) || cs_d <= d)
             return error("countersink must be {diameter} larger than the hole (90 degree cone).");
         cs_depth = (cs_d - d) / 2.;
-        if (cs_depth >= depth)
+        const double limit = through && !std::isnan(exit) ? exit : depth;
+        if (cs_depth >= limit)
             return error("A 90 degree countersink from " + mm(cs_d) + " to " + mm(d) + " mm is " + mm(cs_depth) +
-                         " mm deep, as deep as the hole (" + mm(depth) + " mm). Make the hole deeper or the countersink smaller.");
+                         " mm deep, as deep as the " + (through ? "part here (" : "hole (") + mm(limit) + " mm). Make the hole deeper or the countersink smaller.");
     }
 
     json warnings = json::array();
@@ -1686,9 +1748,9 @@ json tool_add_hole(const json& args)
             for (int k = 0; k < 8; ++k) {
                 const double a   = k * PI / 4.;
                 const Vec3d  off = u * std::cos(a) + v * std::sin(a);
-                if (breaks.empty() && !solid_along(obj, pos + off * f.r, dir, fd))
+                if (breaks.empty() && !solid_along(obj, pos + off * f.r, dir, fd, inst))
                     breaks = f.what;
-                else if (thin.empty() && !solid_along(obj, pos + off * (f.r + 0.8), dir, fd))
+                else if (thin.empty() && !solid_along(obj, pos + off * (f.r + 0.8), dir, fd, inst))
                     thin = f.what;
             }
         }
@@ -1726,17 +1788,22 @@ json tool_add_hole(const json& args)
     }
 
     std::vector<int> idxs;
+    const auto       order_before = volume_order(obj);
     {
         Plater::TakeSnapshot snapshot(plater(), "Add hole (MCP)");
         std::vector<ModelVolume*> added;
         for (size_t i = 0; i < pieces.size(); ++i)
-            added.push_back(add_world_volume(obj, std::move(pieces[i].first), ModelVolumeType::NEGATIVE_VOLUME, pieces[i].second, names[i]));
+            added.push_back(add_world_volume(obj, std::move(pieces[i].first), ModelVolumeType::NEGATIVE_VOLUME, pieces[i].second, names[i], inst));
         idxs = refresh_parts(obj_idx, added);
     }
     json parts = json::array();
     for (int i : idxs)
         parts.push_back(part_json(obj, size_t(i)));
     json res = {{"object", object_json(obj_idx)}, {"parts", parts}, {"depth_mm", round2(depth)}};
+    if (others_renumbered(obj, order_before))
+        warnings.push_back("Other parts' volume_index values changed (parts are sorted by type); call get_object_settings.");
+    if (obj->instances.size() > 1)
+        res["instance"] = inst;
     if (!warnings.empty())
         res["warnings"] = warnings;
     res["note"] = "Holes are negative parts, cut out when slicing. render_plate shows only solid parts, so check holes in a slice "
@@ -1819,6 +1886,7 @@ json tool_edit_part(const json& args)
         return error("Nothing to change. Give center, move, rotate, size, name or type.");
 
     std::vector<int> idxs;
+    const auto       order_before = volume_order(obj);
     {
         Plater::TakeSnapshot snapshot(plater(), "Edit part (MCP)");
         if (changed)
@@ -1830,8 +1898,9 @@ json tool_edit_part(const json& args)
         idxs = refresh_parts(obj_idx, {v});
     }
     json res = {{"object", object_json(obj_idx)}, {"part", part_json(obj, size_t(idxs.front()))}};
-    if (idxs.front() != vi)
-        res["note"] = "The part's index changed to " + std::to_string(idxs.front()) + " (parts are sorted by type).";
+    if (others_renumbered(obj, order_before))
+        res["note"] = "Parts were re-sorted by type: this part is now volume_index " + std::to_string(idxs.front()) +
+                      " and other parts' indexes may have changed; call get_object_settings.";
     return res;
 }
 
@@ -2066,11 +2135,12 @@ void append_tool_definitions(json& tools)
                         "center) along direction (default down). Use it to find a face to put a hole or modifier on, or to measure "
                         "wall thickness. Also returns the object's bounding box.",
         schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
-                {"point", k_vec3}, {"direction", k_dir}}));
+                {"point", k_vec3}, {"direction", k_dir},
+                {"instance", {{"type", "integer"}, {"minimum", 0}, {"description", "Which instance (default: the one at point, else 0)."}}}}));
     add("add_hole", "Cuts a hole into an object with negative parts: a magnet pocket, a screw or bolt hole, a nut trap (shape hex, "
                     "diameter across flats) and optional counterbore {diameter, depth} or 90 degree countersink {diameter}. position "
                     "is the point on the surface where the hole opens (from find_surface); direction points into the part (default "
-                    "down). Give depth, or through: true. Add your own clearance to diameter (e.g. +0.2 mm for a press-fit magnet). "
+                    "down); on any instance of the object. Give depth, or through: true. Add your own clearance to diameter (e.g. +0.2 mm for a press-fit magnet). "
                     "Warns when the hole breaks through or leaves less than 0.8 mm. Undoable.",
         schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
                 {"position", k_vec3}, {"direction", k_dir},
