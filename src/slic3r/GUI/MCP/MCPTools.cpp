@@ -29,6 +29,7 @@
 #include "slic3r/GUI/ObjectDataViewModel.hpp"
 #include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/Selection.hpp"
 #include "slic3r/GUI/Tab.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
@@ -2070,6 +2071,403 @@ json tool_undo(const json& args)
 }
 
 // ---------------------------------------------------------------------------------------------
+// Tools: rotate, lay flat, auto orient, scale, fit
+// ---------------------------------------------------------------------------------------------
+
+constexpr double DEG = M_PI / 180.;
+
+bool has_object_arg(const json& args)
+{
+    return args.contains("object_id") || args.contains("object_index") || args.contains("object_name");
+}
+
+// The instance given by "instance", or all of them.
+bool target_instances(const ModelObject* obj, const json& args, std::vector<size_t>& out, std::string& err)
+{
+    if (obj->instances.empty()) {
+        err = "The object has no instances.";
+        return false;
+    }
+    int k = -1;
+    if (arg_int(args, "instance", k)) {
+        if (k < 0 || k >= int(obj->instances.size())) {
+            err = "instance must be 0 to " + std::to_string(obj->instances.size() - 1) + ".";
+            return false;
+        }
+        out = {size_t(k)};
+    } else
+        for (size_t i = 0; i < obj->instances.size(); ++i)
+            out.push_back(i);
+    return true;
+}
+
+std::vector<Vec3d> footprint_centers(const ModelObject* obj, const std::vector<size_t>& insts)
+{
+    std::vector<Vec3d> c;
+    for (size_t k : insts)
+        c.push_back(obj->instance_bounding_box(k).center());
+    return c;
+}
+
+// After a rotation or scale: centre each instance's footprint on its target, put it on the bed, refresh the plates.
+void settle_instances(int obj_idx, const std::vector<size_t>& insts, const std::vector<Vec3d>& centers)
+{
+    ModelObject* obj = plater()->model().objects[obj_idx];
+    obj->invalidate_bounding_box();
+    for (size_t j = 0; j < insts.size(); ++j) {
+        ModelInstance*      mi = obj->instances[insts[j]];
+        const BoundingBoxf3 bb = obj->instance_bounding_box(insts[j]);
+        Vec3d               shift(centers[j].x() - bb.center().x(), centers[j].y() - bb.center().y(), -bb.min.z());
+        mi->set_offset(mi->get_offset() + shift);
+    }
+    obj->invalidate_bounding_box();
+    for (size_t k = 0; k < obj->instances.size(); ++k)
+        plates().notify_instance_update(obj_idx, int(k));
+    plater()->update();
+}
+
+json placed_json(int obj_idx, const std::vector<size_t>& insts)
+{
+    const ModelObject* obj  = plater()->model().objects[obj_idx];
+    json               list = json::array();
+    for (size_t k : insts) {
+        const BoundingBoxf3 bb = obj->instance_bounding_box(k);
+        list.push_back({{"instance", int(k)},
+                        {"rotation_deg", vec_json(obj->instances[k]->get_rotation() / DEG)},
+                        {"scale", vec_json(obj->instances[k]->get_scaling_factor())},
+                        {"size_mm", vec_json(bb.size())},
+                        {"center_mm", vec_json(bb.center())}});
+    }
+    json res   = {{"object", object_json(obj_idx)}, {"instances", list}};
+    const int plate = plates().find_instance(obj_idx, int(insts.front()));
+    if (plate >= 0) {
+        json p = problems_for_plate(plate);
+        if (!p.empty())
+            res["plate_problems"] = p;
+    }
+    return res;
+}
+
+void rotate_instances(int obj_idx, const std::vector<size_t>& insts, const std::vector<Matrix3d>& rots, const std::string& step,
+                      const std::vector<Vec3d>* centers = nullptr)
+{
+    ModelObject*             obj = plater()->model().objects[obj_idx];
+    const std::vector<Vec3d> old = centers ? *centers : footprint_centers(obj, insts);
+    plater()->take_snapshot(step);
+    for (size_t j = 0; j < insts.size(); ++j)
+        obj->instances[insts[j]]->rotate(rots[j]);
+    settle_instances(obj_idx, insts, old);
+}
+
+// Rotation [x, y, z] degrees about the plate axes, applied x, then y, then z.
+Matrix3d xyz_rotation(const Vec3d& deg)
+{
+    return (Eigen::AngleAxisd(deg.z() * DEG, Vec3d::UnitZ()) * Eigen::AngleAxisd(deg.y() * DEG, Vec3d::UnitY()) *
+            Eigen::AngleAxisd(deg.x() * DEG, Vec3d::UnitX()))
+        .toRotationMatrix();
+}
+
+bool is_quarter_turn(double deg) { return std::abs(std::remainder(deg, 90.)) < 1e-6; }
+
+const char* const TILT_NOTE = "The part is now tilted: it usually needs supports (set_object_settings {\"enable_support\": true}). "
+                              "Check the slice with get_slice_result.";
+
+json tool_rotate_object(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    Vec3d deg = Vec3d::Zero();
+    if (!arg_vec3(args, "rotation", deg))
+        return error("rotation [x, y, z] in degrees is required.");
+    if (deg.cwiseAbs().maxCoeff() < 1e-9)
+        return error("rotation is all zero; nothing to do.");
+    ModelObject*        obj = plater()->model().objects[obj_idx];
+    std::vector<size_t> insts;
+    if (!target_instances(obj, args, insts, err))
+        return error(err);
+    rotate_instances(obj_idx, insts, std::vector<Matrix3d>(insts.size(), xyz_rotation(deg)), "Rotate object (MCP)");
+    json res = placed_json(obj_idx, insts);
+    if (!is_quarter_turn(deg.x()) || !is_quarter_turn(deg.y()))
+        res["notes"] = json::array({TILT_NOTE});
+    return res;
+}
+
+struct FlatFace
+{
+    Vec3d  normal;
+    double area;
+};
+
+// Flat faces of the object's convex hull, i.e. what it can rest on, in plate directions (no translation), largest first.
+std::vector<FlatFace> hull_faces(const ModelObject* obj, size_t inst)
+{
+    TriangleMesh hull = obj->raw_mesh().convex_hull_3d();
+    hull.transform(obj->instances[inst]->get_matrix(true), true);
+    std::vector<FlatFace> faces;
+    const double          tol = std::cos(1. * DEG);
+    for (const Vec3i32& f : hull.its.indices) {
+        const Vec3d a = hull.its.vertices[f[0]].cast<double>(), b = hull.its.vertices[f[1]].cast<double>(),
+                    c = hull.its.vertices[f[2]].cast<double>();
+        Vec3d        n  = (b - a).cross(c - a);
+        const double n2 = n.norm();
+        if (n2 < 1e-9)
+            continue;
+        n /= n2;
+        auto it = std::find_if(faces.begin(), faces.end(), [&](const FlatFace& g) { return g.normal.dot(n) > tol; });
+        if (it == faces.end())
+            faces.push_back({n, n2 / 2.});
+        else
+            it->area += n2 / 2.;
+    }
+    std::sort(faces.begin(), faces.end(), [](const FlatFace& l, const FlatFace& r) { return l.area > r.area; });
+    return faces;
+}
+
+json tool_lay_flat(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    ModelObject*        obj = plater()->model().objects[obj_idx];
+    std::vector<size_t> insts;
+    if (!target_instances(obj, args, insts, err))
+        return error(err);
+
+    const size_t          first = insts.front();
+    std::vector<FlatFace> faces = hull_faces(obj, first);
+    if (faces.empty())
+        return error("The object has no faces to lay on.");
+    json candidates = json::array();
+    for (size_t i = 0; i < faces.size() && i < 6; ++i)
+        candidates.push_back({{"face_direction", vec_json(faces[i].normal)}, {"area_mm2", std::lround(faces[i].area)}});
+
+    Vec3d dir;
+    if (!arg_direction(args, "face_direction", dir)) {
+        int pick = 0;
+        if (arg_int(args, "candidate", pick) && (pick < 0 || pick >= int(candidates.size())))
+            return error("candidate must be 0 to " + std::to_string(candidates.size() - 1) + ".");
+        dir = faces[size_t(pick)].normal;
+    }
+    // The direction is given for the first instance; carry it to the others through the object's own frame.
+    const Matrix3d L0    = obj->instances[first]->get_matrix(true).linear();
+    const Vec3d    local = (L0.transpose() * dir).normalized();
+    std::vector<Matrix3d> rots;
+    bool                  any = false;
+    for (size_t k : insts) {
+        const Matrix3d L = obj->instances[k]->get_matrix(true).linear();
+        const Vec3d    n = (L.inverse().transpose() * local).normalized();
+        rots.push_back(Eigen::Quaterniond::FromTwoVectors(n, -Vec3d::UnitZ()).toRotationMatrix());
+        any |= n.dot(-Vec3d::UnitZ()) < std::cos(0.05 * DEG);
+    }
+    if (!any)
+        return {{"status", "already flat"}, {"faces", candidates}};
+    rotate_instances(obj_idx, insts, rots, "Lay on face (MCP)");
+    json res     = placed_json(obj_idx, insts);
+    res["faces"] = candidates;
+    res["notes"] = json::array({"faces lists the flat faces of the part's convex hull (what it can rest on), largest first, as they "
+                                "were before this change. Use candidate or face_direction to pick another; undo reverts."});
+    return res;
+}
+
+json tool_auto_orient(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    if (has_object_arg(args)) {
+        const int obj_idx = resolve_object(args, err);
+        if (obj_idx < 0)
+            return error(err);
+        GLCanvas3D* canvas = plater()->get_view3D_canvas3D();
+        if (!canvas)
+            return error("The 3D view is not available.");
+        canvas->get_selection().add_object(unsigned(obj_idx), true);
+        plater()->set_prepare_state(Job::PREPARE_STATE_DEFAULT);
+        plater()->orient();
+        return {{"status", "orienting"}, {"object", object_json(obj_idx)},
+                {"note", "Bambu Studio's auto-orient runs in the background (list_plates shows 'busy'). It picks the orientation with "
+                         "the least overhang; check the result with list_objects or render_plate. undo reverts."}};
+    }
+    const int plate = resolve_plate(args, "plate_index", err);
+    if (plate < 0)
+        return error(err);
+    plater()->select_plate(plate, false);
+    plater()->set_prepare_state(Job::PREPARE_STATE_MENU);
+    plater()->orient();
+    return {{"status", "orienting"}, {"plate", plate},
+            {"note", "Auto-orients every object on the plate in the background (list_plates shows 'busy'); locked plates are skipped. "
+                     "Objects can then overlap: arrange the plate afterwards."}};
+}
+
+json tool_scale_object(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    double u = 0.;
+    Vec3d  f = Vec3d::Ones();
+    const bool has_u = arg_number(args, "factor", u), has_f = arg_vec3(args, "factors", f);
+    if (has_u == has_f)
+        return error("Give factor (uniform, e.g. 1.5 = 150%) or factors [x, y, z], not both.");
+    if (has_u)
+        f = Vec3d(u, u, u);
+    if (f.minCoeff() < 0.01 || f.maxCoeff() > 100.)
+        return error("Scale factors must be between 0.01 and 100 (1 = unchanged).");
+    ModelObject*        obj = plater()->model().objects[obj_idx];
+    std::vector<size_t> insts;
+    if (!target_instances(obj, args, insts, err))
+        return error(err);
+    const std::vector<Vec3d> old = footprint_centers(obj, insts);
+    plater()->take_snapshot("Scale object (MCP)");
+    for (size_t k : insts)
+        obj->instances[k]->set_scaling_factor(obj->instances[k]->get_scaling_factor().cwiseProduct(f));
+    settle_instances(obj_idx, insts, old);
+    json res = placed_json(obj_idx, insts);
+    if (has_f)
+        res["notes"] = json::array({"factors scale along the object's own axes, like the Scale fields in Bambu Studio; for a rotated "
+                                    "object they are not the plate's x, y and z."});
+    return res;
+}
+
+struct FitOption
+{
+    Vec3d    base_deg;
+    double   z_deg;
+    Vec3d    size;
+    double   score; // largest of footprint/bed and height/printable height; <= 1 fits
+};
+
+json tool_find_fit(const json& args)
+{
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    ModelObject* obj  = plater()->model().objects[obj_idx];
+    int          inst = 0;
+    if (obj->instances.empty())
+        return error("The object has no instances.");
+    if (arg_int(args, "instance", inst) && (inst < 0 || inst >= int(obj->instances.size())))
+        return error("instance must be 0 to " + std::to_string(obj->instances.size() - 1) + ".");
+    int plate_idx = plates().find_instance(obj_idx, inst);
+    if (args.contains("plate_index") || plate_idx < 0)
+        if ((plate_idx = resolve_plate(args, "plate_index", err)) < 0)
+            return error(err);
+    double margin = 3.;
+    arg_number(args, "margin_mm", margin);
+    if (margin < 0. || margin > 50.)
+        return error("margin_mm must be 0 to 50.");
+    const bool apply = arg_bool(args, "apply", false);
+    if (apply && jobs_busy())
+        return error(BUSY_MSG);
+
+    PartPlate*          plate  = plates().get_plate(plate_idx);
+    const BoundingBoxf3 pb     = plate->get_bounding_box();
+    const double        bw     = pb.size().x() - 2. * margin, bh = pb.size().y() - 2. * margin;
+    const DynamicPrintConfig& printer = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    const double        height = printer.has("printable_height") ? printer.opt_float("printable_height") : 1e9;
+    if (bw <= 0. || bh <= 0.)
+        return error("margin_mm leaves no room on the plate.");
+
+    TriangleMesh hull = obj->raw_mesh().convex_hull_3d();
+    const Matrix3d L  = obj->instances[inst]->get_matrix(true).linear();
+    std::vector<Vec3d> pts;
+    for (const Vec3f& v : hull.its.vertices)
+        pts.push_back(L * v.cast<double>());
+
+    const std::vector<std::pair<Vec3d, const char*>> bases = {
+        {{0, 0, 0}, "as placed"},          {{90, 0, 0}, "tipped 90 about x"}, {{-90, 0, 0}, "tipped -90 about x"},
+        {{0, 90, 0}, "tipped 90 about y"}, {{0, -90, 0}, "tipped -90 about y"}, {{180, 0, 0}, "upside down"}};
+    std::vector<FitOption> best;
+    for (const auto& b : bases) {
+        const Matrix3d B = xyz_rotation(b.first);
+        std::vector<Vec3d> q;
+        double zmin = 1e18, zmax = -1e18;
+        for (const Vec3d& p : pts) {
+            q.push_back(B * p);
+            zmin = std::min(zmin, q.back().z());
+            zmax = std::max(zmax, q.back().z());
+        }
+        FitOption o{b.first, 0., Vec3d::Zero(), 1e18};
+        // Smallest turn first, so an orientation that already fits stays put.
+        for (int step = 0; step <= 180; ++step) {
+            const double a = (step % 2 ? 1 : -1) * double((step + 1) / 2) * 0.5;
+            if (a < -90. || a >= 90.)
+                continue;
+            const double c = std::cos(a * DEG), s = std::sin(a * DEG);
+            double xmin = 1e18, xmax = -1e18, ymin = 1e18, ymax = -1e18;
+            for (const Vec3d& p : q) {
+                const double x = c * p.x() - s * p.y(), y = s * p.x() + c * p.y();
+                xmin = std::min(xmin, x), xmax = std::max(xmax, x), ymin = std::min(ymin, y), ymax = std::max(ymax, y);
+            }
+            const double score = std::max({(xmax - xmin) / bw, (ymax - ymin) / bh, (zmax - zmin) / height});
+            if (score < o.score - 1e-9 && !(o.score <= 1. && score <= 1.)) {
+                o.z_deg = a;
+                o.size  = Vec3d(xmax - xmin, ymax - ymin, zmax - zmin);
+                o.score = score;
+            }
+        }
+        best.push_back(o);
+    }
+
+    // Prefer: fits as placed; else the fitting option with the lowest height (steadier, quicker); else the closest.
+    int pick = -1;
+    for (size_t i = 0; i < best.size(); ++i)
+        if (best[i].score <= 1. && (pick < 0 || (pick != 0 && best[i].size.z() < best[size_t(pick)].size.z() - 0.01)))
+            pick = int(i);
+    const bool fits = pick >= 0;
+    if (!fits)
+        pick = int(std::min_element(best.begin(), best.end(), [](const FitOption& l, const FitOption& r) { return l.score < r.score; }) -
+                   best.begin());
+
+    json options = json::array();
+    for (size_t i = 0; i < best.size(); ++i)
+        options.push_back({{"orientation", bases[i].second}, {"rotation", vec_json(best[i].base_deg)}, {"then_turn_z_deg", best[i].z_deg},
+                           {"size_mm", vec_json(best[i].size)}, {"fits", best[i].score <= 1.}});
+    const FitOption& o   = best[size_t(pick)];
+    const BoundingBoxf3 now = obj->instance_bounding_box(size_t(inst));
+    json res = {{"plate", plate_idx},
+                {"usable_area_mm", json::array({round2(bw), round2(bh)})},
+                {"printable_height_mm", height < 1e8 ? json(round2(height)) : json(nullptr)},
+                {"margin_mm", margin},
+                {"current_size_mm", vec_json(now.size())},
+                {"fits", fits},
+                {"best", options[size_t(pick)]},
+                {"options", options}};
+    json notes = json::array();
+    if (!fits)
+        notes.push_back("It does not fit in any of these orientations. Scaling it by " + mm(std::floor(100. / o.score) / 100.) +
+                        " (scale_object) would make the closest one fit; otherwise cut it into pieces.");
+    if (!plate->get_exclude_areas().empty())
+        notes.push_back("This printer has excluded areas on the plate; they are not counted here. Arrange avoids them.");
+    if (apply && fits) {
+        if (o.score <= 1. && pick == 0 && std::abs(o.z_deg) < 1e-9)
+            notes.push_back("It already fits as placed; nothing was changed.");
+        else {
+            const Matrix3d R = Eigen::AngleAxisd(o.z_deg * DEG, Vec3d::UnitZ()).toRotationMatrix() * xyz_rotation(o.base_deg);
+            const std::vector<Vec3d> center = {pb.center()};
+            rotate_instances(obj_idx, {size_t(inst)}, {R}, "Rotate to fit (MCP)", &center);
+            res["applied"] = placed_json(obj_idx, {size_t(inst)});
+            notes.push_back("Rotated and moved to the plate's centre. Other objects may now overlap it: arrange the plate.");
+        }
+    } else if (apply)
+        notes.push_back("Nothing was changed because it does not fit.");
+    if (!notes.empty())
+        res["notes"] = notes;
+    return res;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Definitions
 // ---------------------------------------------------------------------------------------------
 
@@ -2121,6 +2519,11 @@ const std::vector<ToolEntry>& entries()
         {"edit_part", &tool_edit_part},
         {"delete_part", &tool_delete_part},
         {"undo", &tool_undo},
+        {"rotate_object", &tool_rotate_object},
+        {"lay_flat", &tool_lay_flat},
+        {"auto_orient", &tool_auto_orient},
+        {"scale_object", &tool_scale_object},
+        {"find_fit", &tool_find_fit},
     };
     return e;
 }
@@ -2258,6 +2661,35 @@ void append_tool_definitions(json& tools)
     add("undo", "Undoes (or with action redo, redoes) the last steps in Bambu Studio's undo history, MCP changes and the user's own "
                 "alike. Replies with the names of the steps.",
         schema({{"action", {{"type", "string"}, {"enum", {"undo", "redo"}}}}, {"steps", {{"type", "integer"}, {"minimum", 1}, {"maximum", 20}}}}));
+
+    const json k_inst = {{"type", "integer"}, {"minimum", 0}, {"description", "Only this instance; default all instances of the object."}};
+    add("rotate_object", "Rotates an object by rotation [x, y, z] degrees about the plate axes (applied x, then y, then z), keeps it "
+                         "where it was on the plate and puts it back on the bed. Tilting about x or y prints it at an angle (usually "
+                         "with supports). Replies with each instance's rotation, size and any plate problems. Undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"rotation", k_vec3}, {"instance", k_inst}},
+               {"rotation"}));
+    add("lay_flat", "Lays an object on a face, like the Lay on face tool. Without face_direction it uses the largest flat face of "
+                    "the part's convex hull (what it can rest on); candidate picks another from the faces list in the reply. "
+                    "face_direction is the outward direction of the face that should go down, in plate axes (e.g. a normal from "
+                    "find_surface). Undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"face_direction", k_dir}, {"candidate", {{"type", "integer"}, {"minimum", 0}}}, {"instance", k_inst}}));
+    add("auto_orient", "Runs Bambu Studio's auto-orient (least overhang) on one object, or on every object of a plate when no "
+                       "object is given. Runs in the background: list_plates shows 'busy'. Undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name}, {"plate_index", k_plate}}));
+    add("scale_object", "Scales an object: factor (uniform; 1.5 = 150%) or factors [x, y, z] along the object's own axes, "
+                        "multiplying its current scale. Keeps it in place on the bed. Undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"factor", {{"type", "number"}, {"exclusiveMinimum", 0}}}, {"factors", k_vec3}, {"instance", k_inst}}));
+    add("find_fit", "Checks whether an object fits on a plate and finds a way to make a large part fit: it tries the current "
+                    "orientation and tipped onto each side, each turned about z (diagonal placement), against the plate size less "
+                    "margin_mm (default 3, room for a brim or skirt) and the printable height. With apply true it rotates the "
+                    "object to the best fitting option and centres it on the plate (undoable). If nothing fits it says how much to "
+                    "scale it down.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"plate_index", k_plate}, {"instance", {{"type", "integer"}, {"minimum", 0}}},
+                {"margin_mm", {{"type", "number"}, {"minimum", 0}, {"maximum", 50}}}, {"apply", {{"type", "boolean"}}}}));
 }
 
 ToolFn find_tool(const std::string& name)
