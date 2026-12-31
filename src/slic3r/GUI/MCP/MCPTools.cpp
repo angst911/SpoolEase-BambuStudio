@@ -15,6 +15,7 @@
 #include <boost/nowide/fstream.hpp>
 
 #include <miniz.h>
+#include <wx/utils.h>
 
 #include "slic3r/GUI/3DScene.hpp"
 #include "slic3r/GUI/Camera.hpp"
@@ -96,6 +97,17 @@ Plater*        plater() { return wxGetApp().plater(); }
 PartPlateList& plates() { return plater()->get_partplate_list(); }
 
 // Plate from args[key], or the current plate when it is not given.
+// Arrange, orient and other plater jobs run through Plater's job group, which the UI worker's
+// is_idle() does not cover. A job's own running flag is set on its thread and cleared before
+// finalize() writes the result back, so neither covers the whole job either. Job::start() holds
+// the busy cursor from the start until finalize() has run, so wxIsBusy() closes both gaps.
+bool jobs_busy()
+{
+    return !plater()->get_ui_job_worker().is_idle() || plater()->is_any_job_running() || wxIsBusy();
+}
+
+const char* const BUSY_MSG = "Bambu Studio is running a job (arranging?). Retry when list_plates no longer shows 'busy'.";
+
 int resolve_plate(const json& args, const char* key, std::string& err)
 {
     int idx = plates().get_curr_plate_index();
@@ -446,7 +458,7 @@ json tool_list_plates(const json&)
     json res = {{"plates", out}, {"current_plate_index", list.get_curr_plate_index()}};
     if (off_plate > 0)
         res["objects_on_no_plate"] = off_plate;
-    if (!plater()->get_ui_job_worker().is_idle())
+    if (jobs_busy())
         res["busy"] = "Bambu Studio is running a job (for example arranging). Positions may still change.";
     return res;
 }
@@ -480,6 +492,8 @@ json tool_select_plate(const json& args)
 
 json tool_add_plate(const json&)
 {
+    if (jobs_busy())
+        return error(BUSY_MSG);
     PartPlateList& list   = plates();
     const int      before = list.get_plate_count();
     plater()->take_snapshot("Add plate (MCP)");
@@ -501,8 +515,8 @@ json tool_delete_plate(const json& args)
         return error(err);
     if (plates().get_plate_count() <= 1)
         return error("The last plate cannot be deleted.");
-    if (!plater()->get_ui_job_worker().is_idle())
-        return error("Bambu Studio is running a job (arranging?). Retry when list_plates no longer shows 'busy'.");
+    if (jobs_busy())
+        return error(BUSY_MSG);
 
     // Objects with an instance on this plate. Bambu Studio's own plate delete moves them to "no plate";
     // here they are deleted (delete_objects) or the call is refused, so nothing is left on no plate.
@@ -546,6 +560,8 @@ json tool_delete_plate(const json& args)
 
 json tool_move_object(const json& args)
 {
+    if (jobs_busy())
+        return error(BUSY_MSG);
     std::string err;
     const int   obj_idx = resolve_object(args, err);
     if (obj_idx < 0)
@@ -588,17 +604,20 @@ json tool_move_object(const json& args)
 
 json tool_delete_object(const json& args)
 {
+    if (jobs_busy())
+        return error(BUSY_MSG);
     std::string err;
     const int   obj_idx = resolve_object(args, err);
     if (obj_idx < 0)
         return error(err);
     const std::string name = plater()->model().objects[obj_idx]->name;
+    const long long   oid  = (long long) plater()->model().objects[obj_idx]->id().id;
     {
         Plater::TakeSnapshot snapshot(plater(), "Delete object (MCP)");
         if (!plater()->delete_object_from_model(size_t(obj_idx)))
             return error("Bambu Studio did not delete the object.");
     }
-    return {{"deleted", {{"index", obj_idx}, {"name", name}}}, {"objects_left", plater()->model().objects.size()},
+    return {{"deleted", {{"id", oid}, {"index", obj_idx}, {"name", name}}}, {"objects_left", plater()->model().objects.size()},
             {"note", "Object indexes after this one have shifted down by one."}};
 }
 
@@ -608,8 +627,8 @@ json tool_arrange(const json& args)
     arg_string(args, "scope", scope);
     if (scope != "all" && scope != "plate")
         return error("scope must be 'all' or 'plate'.");
-    if (!plater()->get_ui_job_worker().is_idle())
-        return error("Bambu Studio is already running a job. Retry when list_plates no longer shows 'busy'.");
+    if (jobs_busy())
+        return error(BUSY_MSG);
     if (scope == "plate") {
         std::string err;
         const int   idx = resolve_plate(args, "plate_index", err);
@@ -901,6 +920,8 @@ json tool_get_object_settings(const json& args)
 
 json tool_set_object_settings(const json& args)
 {
+    if (jobs_busy())
+        return error(BUSY_MSG);
     std::string err;
     const int   obj_idx = resolve_object(args, err);
     if (obj_idx < 0)
@@ -937,6 +958,25 @@ json tool_set_object_settings(const json& args)
             if (!to_config_text(it.value(), text)) {
                 errors[key] = "value must be a number, true/false, an enum name or an array of those";
                 continue;
+            }
+            if ((def->type == coInt || def->type == coInts) && !it.value().is_boolean()) {
+                bool whole = true;
+                auto check = [&whole](const json& v) {
+                    if (v.is_number_float()) {
+                        const double d = v.get<double>();
+                        whole = whole && d == std::floor(d);
+                    } else if (v.is_string()) {
+                        whole = whole && v.get<std::string>().find_first_of(".eE") == std::string::npos;
+                    }
+                };
+                if (it.value().is_array())
+                    for (const json& e : it.value()) check(e);
+                else
+                    check(it.value());
+                if (!whole) {
+                    errors[key] = "expects a whole number";
+                    continue;
+                }
             }
             DynamicPrintConfig probe;
             try {
