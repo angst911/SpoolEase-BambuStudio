@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "slic3r/GUI/Jobs/Job.hpp"
 #include "slic3r/GUI/Jobs/Worker.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
+#include "slic3r/GUI/ObjectDataViewModel.hpp"
 #include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/Tab.hpp"
@@ -32,6 +34,7 @@
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCode/ThumbnailData.hpp"
+#include "libslic3r/Geometry.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -443,8 +446,14 @@ json tool_list_plates(const json&)
     json           out  = json::array();
     for (int i = 0; i < list.get_plate_count(); ++i) {
         PartPlate* p = list.get_plate(i);
-        json       j = {{"index", i}, {"objects", p->get_objects_on_this_plate().size()},
-                        {"sliced", p->is_slice_result_valid()}};
+        int inside = 0;
+        for (size_t o = 0; o < plater()->model().objects.size(); ++o)
+            if (object_plate(int(o)) == i)
+                ++inside;
+        const int touching = int(p->get_objects_on_this_plate().size());
+        json      j        = {{"index", i}, {"objects", inside}, {"sliced", p->is_slice_result_valid()}};
+        if (touching > inside)
+            j["objects_over_edge"] = touching - inside;
         if (!p->get_plate_name().empty())
             j["name"] = p->get_plate_name();
         if (p->is_locked())
@@ -526,7 +535,7 @@ json tool_delete_plate(const json& args)
     for (int i = 0; i < int(model.objects.size()); ++i) {
         bool here = false, elsewhere = false;
         for (int k = 0; k < int(model.objects[i]->instances.size()); ++k)
-            (plates().find_instance_belongs(i, k) == idx ? here : elsewhere) = true;
+            (plates().get_plate(idx)->contain_instance(i, k) ? here : elsewhere) = true;
         if (here) {
             on_plate.push_back(i);
             if (elsewhere) spanning.push_back(model.objects[i]->name);
@@ -866,6 +875,16 @@ json tool_select_preset(const json& args)
 // Tools: per-object settings
 // ---------------------------------------------------------------------------------------------
 
+json part_json(const ModelObject* obj, size_t i);
+
+int volume_index_of_ptr(const ModelObject* obj, const ModelVolume* v)
+{
+    for (size_t i = 0; i < obj->volumes.size(); ++i)
+        if (obj->volumes[i] == v)
+            return int(i);
+    return 0;
+}
+
 ModelConfig* target_config(ModelObject* obj, const json& args, ModelVolume*& volume, std::string& err)
 {
     volume = nullptr;
@@ -903,19 +922,79 @@ json tool_get_object_settings(const json& args)
     }
     json res = {{"object", object_json(obj_idx)}, {"overrides", overrides}};
     if (volume)
-        res["part"] = {{"index", args["volume_index"]}, {"name", volume->name}, {"type", volume_type(volume->type())}};
+        res["part"] = part_json(obj, size_t(volume_index_of_ptr(obj, volume)));
     else {
         json parts = json::array();
-        for (size_t i = 0; i < obj->volumes.size(); ++i) {
-            const ModelVolume* v = obj->volumes[i];
-            json p = {{"index", i}, {"name", v->name}, {"type", volume_type(v->type())}};
-            if (!v->config.get().keys().empty())
-                p["setting_overrides"] = v->config.get().keys().size();
-            parts.push_back(p);
-        }
+        for (size_t i = 0; i < obj->volumes.size(); ++i)
+            parts.push_back(part_json(obj, i));
         res["parts"] = parts;
     }
     return res;
+}
+
+// Checks and stages settings for one object or part: keys must be per-object keys of a settable
+// type with a valid, in-range value. Rejected keys go to errors with the reason.
+void stage_params(DynamicPrintConfig& staged, const json& params, json& applied, json& errors)
+{
+    for (auto it = params.begin(); it != params.end(); ++it) {
+        const std::string& key = it.key();
+        if (!object_level_keys().count(key)) {
+            errors[key] = "not a setting a single object or part can override";
+            continue;
+        }
+        const ConfigOptionDef* def = print_config_def.get(key);
+        if (!def || !settable_type(def->type)) {
+            errors[key] = "this kind of setting cannot be changed over MCP";
+            continue;
+        }
+        std::string text;
+        if (!to_config_text(it.value(), text)) {
+            errors[key] = "value must be a number, true/false, an enum name or an array of those";
+            continue;
+        }
+        if ((def->type == coInt || def->type == coInts) && !it.value().is_boolean()) {
+            bool whole = true;
+            auto check = [&whole](const json& v) {
+                if (v.is_number_float()) {
+                    const double d = v.get<double>();
+                    whole = whole && d == std::floor(d);
+                } else if (v.is_string()) {
+                    whole = whole && v.get<std::string>().find_first_of(".eE") == std::string::npos;
+                }
+            };
+            if (it.value().is_array())
+                for (const json& e : it.value()) check(e);
+            else
+                check(it.value());
+            if (!whole) {
+                errors[key] = "expects a whole number";
+                continue;
+            }
+        }
+        DynamicPrintConfig probe;
+        try {
+            probe.set_deserialize_strict(key, text);
+        } catch (const std::exception&) {
+            std::string allowed;
+            if (def->type == coEnum || def->type == coEnums)
+                allowed = " Allowed: " + boost::algorithm::join(def->enum_values, ", ") + ".";
+            errors[key] = "invalid value '" + text.substr(0, 64) + "'." + allowed;
+            continue;
+        }
+        bool ok_range = false;
+        try {
+            ok_range = in_range(probe.option(key), def);
+        } catch (const std::exception& e) {
+            errors[key] = std::string("could not check the value: ") + e.what();
+            continue;
+        }
+        if (!ok_range) {
+            errors[key] = "out of range (" + std::to_string(def->min) + " to " + std::to_string(def->max) + ")";
+            continue;
+        }
+        staged.set_key_value(key, probe.option(key)->clone());
+        applied[key] = staged.opt_serialize(key);
+    }
 }
 
 json tool_set_object_settings(const json& args)
@@ -943,65 +1022,7 @@ json tool_set_object_settings(const json& args)
     json               errors = json::object();
     json               applied = json::object();
     if (has_params) {
-        for (auto it = params_it->begin(); it != params_it->end(); ++it) {
-            const std::string& key = it.key();
-            if (!object_level_keys().count(key)) {
-                errors[key] = "not a setting a single object or part can override";
-                continue;
-            }
-            const ConfigOptionDef* def = print_config_def.get(key);
-            if (!def || !settable_type(def->type)) {
-                errors[key] = "this kind of setting cannot be changed over MCP";
-                continue;
-            }
-            std::string text;
-            if (!to_config_text(it.value(), text)) {
-                errors[key] = "value must be a number, true/false, an enum name or an array of those";
-                continue;
-            }
-            if ((def->type == coInt || def->type == coInts) && !it.value().is_boolean()) {
-                bool whole = true;
-                auto check = [&whole](const json& v) {
-                    if (v.is_number_float()) {
-                        const double d = v.get<double>();
-                        whole = whole && d == std::floor(d);
-                    } else if (v.is_string()) {
-                        whole = whole && v.get<std::string>().find_first_of(".eE") == std::string::npos;
-                    }
-                };
-                if (it.value().is_array())
-                    for (const json& e : it.value()) check(e);
-                else
-                    check(it.value());
-                if (!whole) {
-                    errors[key] = "expects a whole number";
-                    continue;
-                }
-            }
-            DynamicPrintConfig probe;
-            try {
-                probe.set_deserialize_strict(key, text);
-            } catch (const std::exception&) {
-                std::string allowed;
-                if (def->type == coEnum || def->type == coEnums)
-                    allowed = " Allowed: " + boost::algorithm::join(def->enum_values, ", ") + ".";
-                errors[key] = "invalid value '" + text.substr(0, 64) + "'." + allowed;
-                continue;
-            }
-            bool ok_range = false;
-            try {
-                ok_range = in_range(probe.option(key), def);
-            } catch (const std::exception& e) {
-                errors[key] = std::string("could not check the value: ") + e.what();
-                continue;
-            }
-            if (!ok_range) {
-                errors[key] = "out of range (" + std::to_string(def->min) + " to " + std::to_string(def->max) + ")";
-                continue;
-            }
-            staged.set_key_value(key, probe.option(key)->clone());
-            applied[key] = staged.opt_serialize(key);
-        }
+        stage_params(staged, *params_it, applied, errors);
     }
     json removed = json::array();
     if (has_remove)
@@ -1196,6 +1217,614 @@ json tool_render_plate(const json& args)
 }
 
 // ---------------------------------------------------------------------------------------------
+// Tools: parts, modifiers and holes
+// ---------------------------------------------------------------------------------------------
+
+// Positions and sizes are in plate (world) millimetres, as Bambu Studio shows them; parts are
+// placed relative to the object's first instance.
+
+bool arg_vec3(const json& args, const char* key, Vec3d& out)
+{
+    const auto it = args.find(key);
+    if (it == args.end() || it->is_null())
+        return false;
+    if (!it->is_array() || it->size() != 3)
+        throw std::invalid_argument(std::string("'") + key + "' must be an array of 3 numbers [x, y, z]");
+    for (int i = 0; i < 3; ++i) {
+        if (!(*it)[i].is_number())
+            throw std::invalid_argument(std::string("'") + key + "' must be an array of 3 numbers [x, y, z]");
+        out[i] = (*it)[i].get<double>();
+    }
+    return true;
+}
+
+bool arg_number(const json& args, const char* key, double& out)
+{
+    const auto it = args.find(key);
+    if (it == args.end() || it->is_null())
+        return false;
+    if (!it->is_number())
+        throw std::invalid_argument(std::string("'") + key + "' must be a number");
+    out = it->get<double>();
+    return true;
+}
+
+// Direction from "down", "up", "+x", "-x", "+y", "-y", "+z", "-z" or a vector [x, y, z].
+bool arg_direction(const json& args, const char* key, Vec3d& out)
+{
+    const auto it = args.find(key);
+    if (it == args.end() || it->is_null())
+        return false;
+    if (it->is_string()) {
+        static const std::map<std::string, Vec3d> names = {
+            {"down", -Vec3d::UnitZ()}, {"up", Vec3d::UnitZ()},  {"-z", -Vec3d::UnitZ()}, {"+z", Vec3d::UnitZ()},
+            {"-x", -Vec3d::UnitX()},   {"+x", Vec3d::UnitX()},  {"-y", -Vec3d::UnitY()}, {"+y", Vec3d::UnitY()}};
+        const auto n = names.find(it->get<std::string>());
+        if (n == names.end())
+            throw std::invalid_argument(std::string("'") + key + "' must be down, up, +x, -x, +y, -y, +z, -z or [x, y, z]");
+        out = n->second;
+        return true;
+    }
+    if (!arg_vec3(args, key, out) || out.norm() < 1e-9)
+        throw std::invalid_argument(std::string("'") + key + "' must not be a zero vector");
+    out.normalize();
+    return true;
+}
+
+double round2(double v) { return std::round(v * 100.) / 100.; }
+json   vec_json(const Vec3d& v) { return json::array({round2(v.x()), round2(v.y()), round2(v.z())}); }
+
+const Transform3d& instance_matrix(const ModelObject* obj) { return obj->instances.front()->get_matrix(); }
+
+json part_json(const ModelObject* obj, size_t i)
+{
+    const ModelVolume*  v  = obj->volumes[i];
+    const BoundingBoxf3 bb = v->mesh().transformed_bounding_box(instance_matrix(obj) * v->get_matrix());
+    json p = {{"index", i}, {"name", v->name}, {"type", volume_type(v->type())},
+              {"center_mm", vec_json(bb.center())}, {"size_mm", vec_json(bb.size())}};
+    if (!v->config.get().keys().empty())
+        p["setting_overrides"] = v->config.get().keys().size();
+    return p;
+}
+
+int volume_index_of(const ModelObject* obj, const ModelVolume* v)
+{
+    for (size_t i = 0; i < obj->volumes.size(); ++i)
+        if (obj->volumes[i] == v)
+            return int(i);
+    return -1;
+}
+
+bool parse_part_type(const std::string& s, ModelVolumeType& out)
+{
+    static const std::map<std::string, ModelVolumeType> names = {
+        {"part", ModelVolumeType::MODEL_PART},           {"modifier", ModelVolumeType::PARAMETER_MODIFIER},
+        {"support_blocker", ModelVolumeType::SUPPORT_BLOCKER}, {"support_enforcer", ModelVolumeType::SUPPORT_ENFORCER},
+        {"negative_volume", ModelVolumeType::NEGATIVE_VOLUME}};
+    const auto it = names.find(s);
+    if (it == names.end())
+        return false;
+    out = it->second;
+    return true;
+}
+
+// Hits of the line through `point` along `dir` with the object's solid parts, in order along dir.
+struct RayHit
+{
+    double t;
+    Vec3d  pos;
+    Vec3d  normal;
+    bool   enters;
+};
+
+std::vector<RayHit> cast_line(const ModelObject* obj, const Vec3d& point, const Vec3d& dir)
+{
+    const BoundingBoxf3 bb     = obj->instance_bounding_box(0);
+    const double        reach  = bb.size().norm() + 10.;
+    const Vec3d         origin = point - dir * reach;
+    std::vector<RayHit> hits;
+    for (const ModelVolume* v : obj->volumes) {
+        if (!v->is_model_part())
+            continue;
+        const Transform3d           m   = instance_matrix(obj) * v->get_matrix();
+        const indexed_triangle_set& its = v->mesh().its;
+        for (const stl_triangle_vertex_indices& f : its.indices) {
+            const Vec3d a = m * its.vertices[f[0]].cast<double>();
+            const Vec3d b = m * its.vertices[f[1]].cast<double>();
+            const Vec3d c = m * its.vertices[f[2]].cast<double>();
+            const Vec3d e1 = b - a, e2 = c - a;
+            const Vec3d p  = dir.cross(e2);
+            const double det = e1.dot(p);
+            if (std::abs(det) < 1e-12)
+                continue;
+            const Vec3d  s = origin - a;
+            const double u = s.dot(p) / det;
+            if (u < 0. || u > 1.)
+                continue;
+            const Vec3d  q = s.cross(e1);
+            const double w = dir.dot(q) / det;
+            if (w < 0. || u + w > 1.)
+                continue;
+            const double t = e2.dot(q) / det;
+            if (t <= 0.)
+                continue;
+            Vec3d n = e1.cross(e2);
+            if (n.norm() < 1e-12)
+                continue;
+            n.normalize();
+            hits.push_back({t - reach, origin + dir * t, n, n.dot(dir) < 0.});
+        }
+    }
+    std::sort(hits.begin(), hits.end(), [](const RayHit& l, const RayHit& r) { return l.t < r.t; });
+    // Drop duplicates where the line crosses a shared triangle edge.
+    std::vector<RayHit> out;
+    for (const RayHit& h : hits)
+        if (out.empty() || std::abs(h.t - out.back().t) > 1e-4 || h.enters != out.back().enters)
+            out.push_back(h);
+    return out;
+}
+
+// Adds `mesh` (already centred on the origin, in mm) to the object as `type`, with its world
+// pose given by `world` (rotation and translation). Returns the new volume (not yet re-sorted).
+ModelVolume* add_world_volume(ModelObject* obj, TriangleMesh&& mesh, ModelVolumeType type, const Transform3d& world, const std::string& name)
+{
+    ModelVolume* v = obj->add_volume(std::move(mesh), type, false);
+    v->set_transformation(Geometry::Transformation(instance_matrix(obj).inverse() * world));
+    v->name = name;
+    int extruder_id = 0;
+    if (type == ModelVolumeType::MODEL_PART && obj->config.has("extruder"))
+        extruder_id = obj->config.opt_int("extruder");
+    v->config.set_key_value("extruder", new ConfigOptionInt(extruder_id));
+    v->source.is_from_builtin_objects = true;
+    return v;
+}
+
+// Object list, plates and canvas after parts were added or changed. Returns the parts' indexes
+// after Bambu Studio re-sorts them (parts first, then negative volumes, modifiers, blockers...).
+std::vector<int> refresh_parts(int obj_idx, const std::vector<ModelVolume*>& added)
+{
+    ModelObject* obj = plater()->model().objects[obj_idx];
+    obj->invalidate_bounding_box();
+    ObjectList* list = wxGetApp().obj_list();
+    list->reorder_volumes_and_get_selection(obj_idx);
+    bool has_part = false;
+    std::vector<int> idxs;
+    for (ModelVolume* v : added) {
+        idxs.push_back(volume_index_of(obj, v));
+        has_part = has_part || v->is_model_part();
+    }
+    if (has_part)
+        plater()->get_view3D_canvas3D()->update_instance_printable_state_for_object(size_t(obj_idx));
+    for (size_t k = 0; k < obj->instances.size(); ++k)
+        plates().notify_instance_update(obj_idx, int(k));
+    plater()->changed_object(obj_idx);
+    return idxs;
+}
+
+TriangleMesh centred_primitive(const std::string& shape, const Vec3d& size, std::string& err)
+{
+    indexed_triangle_set its;
+    const double         fa = 2. * PI / 96.;
+    if (shape == "box")
+        its = its_make_cube(1., 1., 1.);
+    else if (shape == "cylinder")
+        its = its_make_cylinder(0.5, 1., fa);
+    else if (shape == "cone")
+        its = its_make_cone(0.5, 1., fa);
+    else if (shape == "sphere")
+        its = its_make_sphere(0.5, fa);
+    else {
+        err = "shape must be box, cylinder, cone or sphere.";
+        return {};
+    }
+    TriangleMesh mesh(std::move(its));
+    const BoundingBoxf3 bb = mesh.bounding_box();
+    mesh.translate(-bb.center().cast<float>());
+    mesh.scale(size.cast<float>());
+    return mesh;
+}
+
+Transform3d pose(const Vec3d& center, const Vec3d& rotation_deg)
+{
+    Transform3d t = Transform3d::Identity();
+    t.translate(center);
+    t.rotate(Eigen::AngleAxisd(Geometry::deg2rad(rotation_deg.z()), Vec3d::UnitZ()) *
+             Eigen::AngleAxisd(Geometry::deg2rad(rotation_deg.y()), Vec3d::UnitY()) *
+             Eigen::AngleAxisd(Geometry::deg2rad(rotation_deg.x()), Vec3d::UnitX()));
+    return t;
+}
+
+Transform3d pose_along(const Vec3d& center, const Vec3d& axis)
+{
+    Transform3d t = Transform3d::Identity();
+    t.translate(center);
+    t.rotate(Eigen::Quaterniond::FromTwoVectors(Vec3d::UnitZ(), axis));
+    return t;
+}
+
+json tool_add_part(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    ModelObject* obj = plater()->model().objects[obj_idx];
+    if (obj->instances.empty())
+        return error("The object has no instances.");
+    if (obj->is_cut())
+        return error("Parts cannot be added to a cut object over MCP.");
+
+    std::string type_s;
+    ModelVolumeType type;
+    if (!arg_string(args, "type", type_s) || !parse_part_type(type_s, type))
+        return error("type must be modifier, support_blocker, support_enforcer, negative_volume or part.");
+    std::string shape = "box";
+    arg_string(args, "shape", shape);
+
+    const BoundingBoxf3 obb = obj->instance_bounding_box(0);
+    Vec3d size = Vec3d::Zero();
+    if (!arg_vec3(args, "size", size)) {
+        double d = 0., h = 0.;
+        if (arg_number(args, "diameter", d) && arg_number(args, "height", h))
+            size = Vec3d(d, d, h);
+        else
+            return error("Give size [x, y, z] in mm (for a cylinder or cone: [diameter, diameter, height]), or diameter and height.");
+    }
+    if (size.minCoeff() <= 0. || size.maxCoeff() > 10000.)
+        return error("size must be positive (mm).");
+    Vec3d center = obb.center();
+    arg_vec3(args, "center", center);
+
+    Transform3d world;
+    Vec3d axis, rot = Vec3d::Zero();
+    if (arg_direction(args, "axis", axis))
+        world = pose_along(center, axis);
+    else {
+        arg_vec3(args, "rotation", rot);
+        world = pose(center, rot);
+    }
+
+    TriangleMesh mesh = centred_primitive(shape, size, err);
+    if (!err.empty())
+        return error(err);
+
+    std::string name;
+    if (!arg_string(args, "name", name) || name.empty())
+        name = type_s + "-" + shape;
+
+    json applied = json::object(), errors = json::object();
+    DynamicPrintConfig staged;
+    const auto params_it = args.find("settings");
+    if (params_it != args.end() && !params_it->is_null()) {
+        if (type != ModelVolumeType::PARAMETER_MODIFIER && type != ModelVolumeType::MODEL_PART)
+            return error("settings only apply to a modifier or a part.");
+        if (!params_it->is_object())
+            return error("settings must be an object of key: value.");
+        stage_params(staged, *params_it, applied, errors);
+        if (!errors.empty())
+            return {{"error", "Some settings were rejected; nothing was added."}, {"errors", errors}};
+    }
+
+    std::vector<int> idxs;
+    {
+        Plater::TakeSnapshot snapshot(plater(), "Add " + type_s + " (MCP)");
+        ModelVolume* v = add_world_volume(obj, std::move(mesh), type, world, name);
+        if (!staged.empty())
+            v->config.assign_config(staged);
+        idxs = refresh_parts(obj_idx, {v});
+    }
+    json res = {{"object", object_json(obj_idx)}, {"part", part_json(obj, size_t(idxs.front()))}};
+    if (!applied.empty())
+        res["settings"] = applied;
+    if (obj->instances.size() > 1)
+        res["note"] = "The object has several instances; the part was placed relative to the first and appears in all of them.";
+    return res;
+}
+
+json tool_find_surface(const json& args)
+{
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    const ModelObject* obj = plater()->model().objects[obj_idx];
+    if (obj->instances.empty())
+        return error("The object has no instances.");
+    const BoundingBoxf3 bb = obj->instance_bounding_box(0);
+    Vec3d point = bb.center(), dir = -Vec3d::UnitZ();
+    arg_vec3(args, "point", point);
+    arg_direction(args, "direction", dir);
+
+    const std::vector<RayHit> hits = cast_line(obj, point, dir);
+    json list = json::array(), solid = json::array();
+    for (size_t i = 0; i < hits.size() && i < 64; ++i)
+        list.push_back({{"position_mm", vec_json(hits[i].pos)}, {"normal", vec_json(hits[i].normal)},
+                        {"surface", hits[i].enters ? "enters" : "exits"}});
+    for (size_t i = 0; i + 1 < hits.size(); ++i)
+        if (hits[i].enters && !hits[i + 1].enters)
+            solid.push_back({{"from_mm", vec_json(hits[i].pos)}, {"to_mm", vec_json(hits[i + 1].pos)},
+                             {"thickness_mm", round2(hits[i + 1].t - hits[i].t)}});
+    json res = {{"object", object_json(obj_idx)},
+                {"bounding_box", {{"min_mm", vec_json(bb.min)}, {"max_mm", vec_json(bb.max)}}},
+                {"line", {{"point_mm", vec_json(point)}, {"direction", vec_json(dir)}}},
+                {"hits", list},
+                {"solid_spans", solid}};
+    if (hits.empty())
+        res["note"] = "The line misses the object's solid parts.";
+    return res;
+}
+
+json tool_add_hole(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    ModelObject* obj = plater()->model().objects[obj_idx];
+    if (obj->instances.empty())
+        return error("The object has no instances.");
+    if (obj->is_cut())
+        return error("Holes cannot be added to a cut object over MCP.");
+
+    Vec3d pos, dir = -Vec3d::UnitZ();
+    if (!arg_vec3(args, "position", pos))
+        return error("position [x, y, z] is required: the point on the surface where the hole opens (find_surface gives it).");
+    arg_direction(args, "direction", dir);
+    double d = 0.;
+    if (!arg_number(args, "diameter", d) || d <= 0.)
+        return error("diameter (mm) is required. For a hex hole it is the size across flats.");
+    std::string shape = "round";
+    arg_string(args, "shape", shape);
+    if (shape != "round" && shape != "hex")
+        return error("shape must be round or hex.");
+
+    // Where the solid starts and ends along the hole's axis.
+    const std::vector<RayHit> hits = cast_line(obj, pos, dir);
+    double entry = std::numeric_limits<double>::quiet_NaN(), exit = entry;
+    for (size_t i = 0; i < hits.size(); ++i)
+        if (hits[i].enters && hits[i].t > -1.0) {
+            entry = hits[i].t;
+            for (size_t j = i + 1; j < hits.size(); ++j)
+                if (!hits[j].enters) { exit = hits[j].t; break; }
+            break;
+        }
+    if (std::isnan(entry) || std::abs(entry) > 1.0)
+        return error("position is not on the object's surface along direction (no surface within 1 mm). Use find_surface "
+                     "to get a surface point, and direction pointing into the part.");
+
+    const bool through = arg_bool(args, "through", false);
+    double depth = 0.;
+    if (through) {
+        double last_exit = 0.;
+        for (const RayHit& h : hits)
+            if (!h.enters) last_exit = std::max(last_exit, h.t);
+        depth = last_exit + 1.;
+    } else if (!arg_number(args, "depth", depth) || depth <= 0.)
+        return error("depth (mm) is required unless through is true.");
+
+    json warnings = json::array();
+    if (!through && !std::isnan(exit)) {
+        const double left = exit - depth;
+        if (left < 0.)
+            warnings.push_back("The hole is deeper than the part here (" + std::to_string(round2(exit)) + " mm) and breaks through.");
+        else if (left < 0.8)
+            warnings.push_back("Only " + std::to_string(round2(left)) + " mm of material is left under the hole.");
+    }
+
+    const double lead = 0.5; // start above the surface so the opening is clean
+    std::vector<std::pair<TriangleMesh, Transform3d>> pieces;
+    std::vector<std::string>                          names;
+    {
+        const double h = depth + lead;
+        indexed_triangle_set its = shape == "hex" ? its_make_cylinder(d / std::sqrt(3.), h, 2. * PI / 6. * 1.0001)
+                                                  : its_make_cylinder(d / 2., h, 2. * PI / 96.);
+        TriangleMesh m(std::move(its));
+        m.translate(0.f, 0.f, float(-h / 2.));
+        pieces.emplace_back(std::move(m), pose_along(pos + dir * ((depth - lead) / 2.), dir));
+        names.push_back(std::string(shape == "hex" ? "Hex hole " : "Hole ") + std::to_string(round2(d)).substr(0, 5) + " mm");
+    }
+    double cb_d = 0., cb_depth = 0.;
+    if (const auto cb = args.find("counterbore"); cb != args.end() && !cb->is_null()) {
+        if (!cb->is_object() || !arg_number(*cb, "diameter", cb_d) || !arg_number(*cb, "depth", cb_depth) || cb_d <= d || cb_depth <= 0.)
+            return error("counterbore must be {diameter, depth} with diameter larger than the hole.");
+        const double h = cb_depth + lead;
+        TriangleMesh m(its_make_cylinder(cb_d / 2., h, 2. * PI / 96.));
+        m.translate(0.f, 0.f, float(-h / 2.));
+        pieces.emplace_back(std::move(m), pose_along(pos + dir * ((cb_depth - lead) / 2.), dir));
+        names.push_back("Counterbore");
+    }
+    double cs_d = 0.;
+    if (const auto cs = args.find("countersink"); cs != args.end() && !cs->is_null()) {
+        if (!cs->is_object() || !arg_number(*cs, "diameter", cs_d) || cs_d <= d)
+            return error("countersink must be {diameter} larger than the hole (90 degree cone).");
+        // 90 degree cone: radius equals height. Its base sits `lead` above the surface.
+        const double r = cs_d / 2. + lead;
+        TriangleMesh m(its_make_cone(r, r, 2. * PI / 96.));
+        // its_make_cone: base at z = 0, apex at z = r; point the apex into the part.
+        pieces.emplace_back(std::move(m), pose_along(pos - dir * lead, dir));
+        names.push_back("Countersink");
+    }
+
+    std::vector<int> idxs;
+    {
+        Plater::TakeSnapshot snapshot(plater(), "Add hole (MCP)");
+        std::vector<ModelVolume*> added;
+        for (size_t i = 0; i < pieces.size(); ++i)
+            added.push_back(add_world_volume(obj, std::move(pieces[i].first), ModelVolumeType::NEGATIVE_VOLUME, pieces[i].second, names[i]));
+        idxs = refresh_parts(obj_idx, added);
+    }
+    json parts = json::array();
+    for (int i : idxs)
+        parts.push_back(part_json(obj, size_t(i)));
+    json res = {{"object", object_json(obj_idx)}, {"parts", parts}, {"depth_mm", round2(depth)}};
+    if (!warnings.empty())
+        res["warnings"] = warnings;
+    res["note"] = "Holes are negative parts: they are cut out when slicing. Check them with render_plate or a slice; undo removes them.";
+    return res;
+}
+
+json tool_edit_part(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    ModelObject* obj = plater()->model().objects[obj_idx];
+    int vi = -1;
+    if (!arg_int(args, "volume_index", vi) || vi < 0 || vi >= int(obj->volumes.size()))
+        return error("volume_index is required (0 to " + std::to_string(int(obj->volumes.size()) - 1) + ", see get_object_settings).");
+    ModelVolume* v = obj->volumes[vi];
+    if (obj->is_cut() && (v->is_model_part() || v->is_negative_volume()))
+        return error("Parts of a cut object cannot be edited over MCP.");
+
+    const Transform3d inst  = instance_matrix(obj);
+    Transform3d       world = inst * v->get_matrix();
+    const BoundingBoxf3 bb  = v->mesh().transformed_bounding_box(world);
+    bool changed = false;
+
+    Vec3d size;
+    if (arg_vec3(args, "size", size)) {
+        if (size.minCoeff() <= 0.)
+            return error("size must be positive (mm).");
+        // Scale along the part's own axes so its world bounding box gets this size (exact for unrotated parts).
+        Vec3d f;
+        for (int i = 0; i < 3; ++i)
+            f[i] = size[i] / std::max(1e-6, bb.size()[i]);
+        Transform3d s = Transform3d::Identity();
+        s.translate(bb.center());
+        s.scale(f);
+        s.translate(-bb.center());
+        world   = s * world;
+        changed = true;
+    }
+    Vec3d rot;
+    if (arg_vec3(args, "rotate", rot)) {
+        const Vec3d c = v->mesh().transformed_bounding_box(world).center();
+        Transform3d r = pose(c, rot);
+        r.translate(-c);
+        world   = r * world;
+        changed = true;
+    }
+    Vec3d move;
+    if (arg_vec3(args, "move", move)) {
+        world.pretranslate(move);
+        changed = true;
+    }
+    Vec3d center;
+    if (arg_vec3(args, "center", center)) {
+        world.pretranslate(center - v->mesh().transformed_bounding_box(world).center());
+        changed = true;
+    }
+    std::string name, type_s;
+    const bool  rename = arg_string(args, "name", name) && !name.empty();
+    ModelVolumeType new_type = v->type();
+    if (arg_string(args, "type", type_s)) {
+        if (!parse_part_type(type_s, new_type))
+            return error("type must be modifier, support_blocker, support_enforcer, negative_volume or part.");
+        if ((v->is_model_part() || new_type == ModelVolumeType::MODEL_PART) && new_type != v->type()) {
+            int solid = 0;
+            for (const ModelVolume* o : obj->volumes)
+                solid += o->is_model_part();
+            if (v->is_model_part() && solid <= 1)
+                return error("This is the object's last solid part; it cannot become a modifier or negative part.");
+        }
+    }
+    if (!changed && !rename && new_type == v->type())
+        return error("Nothing to change. Give center, move, rotate, size, name or type.");
+
+    std::vector<int> idxs;
+    {
+        Plater::TakeSnapshot snapshot(plater(), "Edit part (MCP)");
+        if (changed)
+            v->set_transformation(Geometry::Transformation(inst.inverse() * world));
+        if (rename)
+            v->name = name;
+        if (new_type != v->type())
+            v->set_type(new_type);
+        idxs = refresh_parts(obj_idx, {v});
+    }
+    json res = {{"object", object_json(obj_idx)}, {"part", part_json(obj, size_t(idxs.front()))}};
+    if (idxs.front() != vi)
+        res["note"] = "The part's index changed to " + std::to_string(idxs.front()) + " (parts are sorted by type).";
+    return res;
+}
+
+json tool_delete_part(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    ModelObject* obj = plater()->model().objects[obj_idx];
+    int vi = -1;
+    if (!arg_int(args, "volume_index", vi) || vi < 0 || vi >= int(obj->volumes.size()))
+        return error("volume_index is required (0 to " + std::to_string(int(obj->volumes.size()) - 1) + ", see get_object_settings).");
+    const ModelVolume* v = obj->volumes[vi];
+    if (obj->is_cut())
+        return error("Parts of a cut object cannot be deleted over MCP.");
+    if (v->is_model_part()) {
+        int solid = 0;
+        for (const ModelVolume* o : obj->volumes)
+            solid += o->is_model_part();
+        if (solid <= 1)
+            return error("This is the object's last solid part. Use delete_object to delete the object.");
+    }
+    const std::string name = v->name, type = volume_type(v->type());
+    {
+        Plater::TakeSnapshot snapshot(plater(), "Delete part (MCP)");
+        ObjectList* list = wxGetApp().obj_list();
+        if (!list->del_subobject_from_object(obj_idx, vi, itVolume))
+            return error("Bambu Studio did not delete the part.");
+        list->delete_volume_from_list(size_t(obj_idx), size_t(vi));
+        list->update_info_items(size_t(obj_idx));
+        refresh_parts(obj_idx, {});
+    }
+    return {{"deleted", {{"index", vi}, {"name", name}, {"type", type}}}, {"object", object_json(obj_idx)},
+            {"note", "Indexes of later parts shifted down by one."}};
+}
+
+json tool_undo(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    bool redo = false;
+    std::string action = "undo";
+    arg_string(args, "action", action);
+    if (action == "redo")
+        redo = true;
+    else if (action != "undo")
+        return error("action must be undo or redo.");
+    int steps = 1;
+    arg_int(args, "steps", steps);
+    if (steps < 1 || steps > 20)
+        return error("steps must be 1 to 20.");
+    if (plater()->is_assemble_undo_stack_active())
+        return error("The assembly view is open; undo there is not supported over MCP.");
+    json done = json::array();
+    for (int i = 0; i < steps; ++i) {
+        std::string name;
+        plater()->undo_redo_topmost_string_getter(!redo, name);
+        const size_t before = plater()->get_active_snapshot_time();
+        if (redo) plater()->redo(); else plater()->undo();
+        if (plater()->get_active_snapshot_time() == before)
+            break;
+        done.push_back(name.empty() ? "(unnamed step)" : name);
+    }
+    if (done.empty())
+        return error(std::string("There is nothing to ") + action + ".");
+    return {{redo ? "redone" : "undone", done}, {"objects", plater()->model().objects.size()},
+            {"note", "Object indexes may have changed; call list_objects."}};
+}
+
+// ---------------------------------------------------------------------------------------------
 // Definitions
 // ---------------------------------------------------------------------------------------------
 
@@ -1241,6 +1870,12 @@ const std::vector<ToolEntry>& entries()
         {"save_project", &tool_save_project},
         {"export_gcode", &tool_export_gcode},
         {"render_plate", &tool_render_plate},
+        {"add_part", &tool_add_part},
+        {"add_hole", &tool_add_hole},
+        {"find_surface", &tool_find_surface},
+        {"edit_part", &tool_edit_part},
+        {"delete_part", &tool_delete_part},
+        {"undo", &tool_undo},
     };
     return e;
 }
@@ -1254,8 +1889,9 @@ void append_tool_definitions(json& tools)
         tools.push_back({{"name", name}, {"description", description}, {"inputSchema", std::move(input)}});
     };
 
-    add("list_plates", "Lists the plates: objects on each, whether it has a valid slice, name and lock state, plus the current plate "
-                       "and how many objects are on no plate. Shows 'busy' while Bambu Studio is arranging.", none);
+    add("list_plates", "Lists the plates: objects fully on each (and objects_over_edge for ones crossing its edge), whether it has a "
+                       "valid slice, name and lock state, plus the current plate and how many objects are not fully on any plate. "
+                       "Shows 'busy' while Bambu Studio is arranging.", none);
     add("list_objects", "Compact list of objects: id (stable; prefer it), index (changes when objects are added, deleted or arranged), name, plate (-1 = on no plate), size in mm, parts, filament slot "
                         "(0 = inherited) and how many settings the object overrides. Filter by plate_index.",
         schema({{"plate_index", {{"type", "integer"}, {"minimum", -1}, {"description", "Only objects on this plate (-1 = on no plate)."}}}}));
@@ -1298,7 +1934,7 @@ void append_tool_definitions(json& tools)
                 {"filament_slot", {{"type", "integer"}, {"minimum", 1}}}},
                {"type", "name"}));
     add("get_object_settings", "Settings one object (or one of its parts, by volume_index) overrides, with the process value next to each, "
-                               "and the object's parts with their type (part, modifier, negative_volume, support_blocker, support_enforcer).",
+                               "and the object's parts with their type (part, modifier, negative_volume, support_blocker, support_enforcer), center and size in plate mm.",
         schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name}, {"volume_index", {{"type", "integer"}, {"minimum", 0}}}}));
     add("set_object_settings", "Overrides process settings for one object or one part (modifiers included), like the object list's "
                                "settings: walls, infill, top/bottom layers, supports, speeds and other per-object keys. remove lists keys "
@@ -1327,6 +1963,55 @@ void append_tool_definitions(json& tools)
                 {"size", {{"type", "integer"}, {"minimum", 128}, {"maximum", 1024}}},
                 {"file_path", {{"type", "string"}}},
                 {"overwrite", k_overwrite}}));
+
+    const json k_vec3 = {{"type", "array"}, {"items", {{"type", "number"}}}, {"minItems", 3}, {"maxItems", 3}};
+    const json k_dir  = {{"description", "down, up, +x, -x, +y, -y, +z, -z, or a vector [x, y, z]."}};
+    add("add_part", "Adds a primitive (box, cylinder, cone or sphere) to an object as a modifier, support_blocker, support_enforcer, "
+                    "negative_volume or extra part, like right-click > Add modifier. Positions and sizes are plate millimetres; center "
+                    "defaults to the object's center. Orient it with rotation [x, y, z] degrees or axis (the shape's height axis). "
+                    "settings (modifier or part only) takes the same keys as set_object_settings, e.g. {\"sparse_infill_density\": "
+                    "\"50%\", \"wall_loops\": 4}. A support_blocker stops supports where it overlaps; size it around the area. Undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"type", {{"type", "string"}, {"enum", {"modifier", "support_blocker", "support_enforcer", "negative_volume", "part"}}}},
+                {"shape", {{"type", "string"}, {"enum", {"box", "cylinder", "cone", "sphere"}}}},
+                {"size", k_vec3}, {"diameter", {{"type", "number"}}}, {"height", {{"type", "number"}}},
+                {"center", k_vec3}, {"rotation", k_vec3}, {"axis", k_dir},
+                {"name", {{"type", "string"}}}, {"settings", {{"type", "object"}}}},
+               {"type"}));
+    add("find_surface", "Casts a line through an object and returns where it crosses the object's surfaces (position, normal, entering "
+                        "or exiting) and the solid spans with their thickness. The line goes through point (default: the object's "
+                        "center) along direction (default down). Use it to find a face to put a hole or modifier on, or to measure "
+                        "wall thickness. Also returns the object's bounding box.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"point", k_vec3}, {"direction", k_dir}}));
+    add("add_hole", "Cuts a hole into an object with negative parts: a magnet pocket, a screw or bolt hole, a nut trap (shape hex, "
+                    "diameter across flats) and optional counterbore {diameter, depth} or 90 degree countersink {diameter}. position "
+                    "is the point on the surface where the hole opens (from find_surface); direction points into the part (default "
+                    "down). Give depth, or through: true. Add your own clearance to diameter (e.g. +0.2 mm for a press-fit magnet). "
+                    "Warns when the hole breaks through or leaves less than 0.8 mm. Undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"position", k_vec3}, {"direction", k_dir},
+                {"diameter", {{"type", "number"}, {"exclusiveMinimum", 0}}}, {"depth", {{"type", "number"}, {"exclusiveMinimum", 0}}},
+                {"through", {{"type", "boolean"}}}, {"shape", {{"type", "string"}, {"enum", {"round", "hex"}}}},
+                {"counterbore", {{"type", "object"}}}, {"countersink", {{"type", "object"}}}},
+               {"position", "diameter"}));
+    add("edit_part", "Changes one part of an object (volume_index from get_object_settings): center or move [dx, dy, dz] in plate mm, "
+                     "rotate [x, y, z] degrees about its center, size [x, y, z] mm, name, or type (modifier, support_blocker, "
+                     "support_enforcer, negative_volume, part). Its settings are changed with set_object_settings and volume_index. Undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"volume_index", {{"type", "integer"}, {"minimum", 0}}},
+                {"center", k_vec3}, {"move", k_vec3}, {"rotate", k_vec3}, {"size", k_vec3},
+                {"name", {{"type", "string"}}},
+                {"type", {{"type", "string"}, {"enum", {"modifier", "support_blocker", "support_enforcer", "negative_volume", "part"}}}}},
+               {"volume_index"}));
+    add("delete_part", "Deletes one part, modifier, blocker or negative part of an object (volume_index from get_object_settings). "
+                       "The last solid part cannot be deleted. Undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"volume_index", {{"type", "integer"}, {"minimum", 0}}}},
+               {"volume_index"}));
+    add("undo", "Undoes (or with action redo, redoes) the last steps in Bambu Studio's undo history, MCP changes and the user's own "
+                "alike. Replies with the names of the steps.",
+        schema({{"action", {{"type", "string"}, {"enum", {"undo", "redo"}}}}, {"steps", {{"type", "integer"}, {"minimum", 1}, {"maximum", 20}}}}));
 }
 
 ToolFn find_tool(const std::string& name)
