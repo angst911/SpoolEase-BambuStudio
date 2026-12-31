@@ -36,6 +36,7 @@
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/miniz_extension.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
 
@@ -875,7 +876,7 @@ json tool_select_preset(const json& args)
 // Tools: per-object settings
 // ---------------------------------------------------------------------------------------------
 
-json part_json(const ModelObject* obj, size_t i);
+json part_json(const ModelObject* obj, size_t i, int inst = 0);
 
 int volume_index_of_ptr(const ModelObject* obj, const ModelVolume* v)
 {
@@ -1052,6 +1053,29 @@ json tool_set_object_settings(const json& args)
 // Tools: project, export and images
 // ---------------------------------------------------------------------------------------------
 
+// Printer, process and filament preset names a .3mf project asks for (Metadata/project_settings.config).
+json project_presets_in_3mf(const fs::path& path)
+{
+    mz_zip_archive zip;
+    mz_zip_zero_struct(&zip);
+    if (!open_zip_reader(&zip, u8(path)))
+        return json();
+    size_t size = 0;
+    void*  data = mz_zip_reader_extract_file_to_heap(&zip, "Metadata/project_settings.config", &size, 0);
+    close_zip_reader(&zip);
+    if (!data)
+        return json();
+    json cfg = json::parse(static_cast<const char*>(data), static_cast<const char*>(data) + size, nullptr, false);
+    mz_free(data);
+    if (!cfg.is_object())
+        return json();
+    json out = json::object();
+    if (cfg.contains("printer_settings_id")) out["printer"] = cfg["printer_settings_id"];
+    if (cfg.contains("print_settings_id")) out["process"] = cfg["print_settings_id"];
+    if (cfg.contains("filament_settings_id") && cfg["filament_settings_id"].is_array()) out["filaments"] = cfg["filament_settings_id"];
+    return out;
+}
+
 json tool_open_project(const json& args)
 {
     std::string raw;
@@ -1082,12 +1106,33 @@ json tool_open_project(const json& args)
         p->new_project(true, true);
     }
 
-    const int ret = p->load_project(wxString::FromUTF8(raw.c_str()));
+    const json requested = project_presets_in_3mf(path);
+    const int  ret       = p->load_project(wxString::FromUTF8(raw.c_str()));
     if (ret == wxID_CANCEL)
         return error("Bambu Studio did not open the project. See dialogs_answered_no for the reason it gave, if any.");
 
+    const json selected = preset_names(*wxGetApp().preset_bundle);
     json res = {{"opened", raw}, {"plates", plates().get_plate_count()}, {"objects", p->model().objects.size()},
-                {"selected", preset_names(*wxGetApp().preset_bundle)}};
+                {"selected", selected}};
+    // Presets the project asked for that Bambu Studio could not use (missing, or not compatible
+    // with the printer) and replaced with another one.
+    json replaced = json::array();
+    auto check = [&replaced](const std::string& what, const json& want, const std::string& got) {
+        if (want.is_string() && !want.get<std::string>().empty() && want.get<std::string>() != got)
+            replaced.push_back({{"preset", what}, {"in_project", want}, {"selected", got}});
+    };
+    if (requested.is_object()) {
+        check("printer", requested.value("printer", json()), selected["printer"].get<std::string>());
+        check("process", requested.value("process", json()), selected["process"].get<std::string>());
+        const json fil = requested.value("filaments", json::array());
+        for (size_t i = 0; i < fil.size() && i < selected["filaments"].size(); ++i)
+            check("filament slot " + std::to_string(i + 1), fil[i], selected["filaments"][i]["preset"].get<std::string>());
+    }
+    if (!replaced.empty()) {
+        res["replaced_presets"] = replaced;
+        res["warning"] = "Some presets in the project were replaced, usually because they are missing or not compatible with "
+                         "the selected printer. Check them before slicing (select_preset).";
+    }
     int off_plate = 0;
     for (size_t i = 0; i < p->model().objects.size(); ++i)
         if (object_plate(int(i)) < 0)
@@ -1325,12 +1370,15 @@ bool others_renumbered(const ModelObject* obj, const std::vector<const ModelVolu
     return false;
 }
 
-json part_json(const ModelObject* obj, size_t i)
+// Part position and size on plate, as placed on instance `inst`.
+json part_json(const ModelObject* obj, size_t i, int inst)
 {
     const ModelVolume*  v  = obj->volumes[i];
-    const BoundingBoxf3 bb = v->mesh().transformed_bounding_box(instance_matrix(obj) * v->get_matrix());
+    const BoundingBoxf3 bb = v->mesh().transformed_bounding_box(instance_matrix(obj, inst) * v->get_matrix());
     json p = {{"index", i}, {"name", v->name}, {"type", volume_type(v->type())},
               {"center_mm", vec_json(bb.center())}, {"size_mm", vec_json(bb.size())}};
+    if (obj->instances.size() > 1)
+        p["on_instance"] = inst;
     if (!v->config.get().keys().empty())
         p["setting_overrides"] = v->config.get().keys().size();
     return p;
@@ -1592,7 +1640,7 @@ json tool_add_part(const json& args)
             v->config.assign_config(staged);
         idxs = refresh_parts(obj_idx, {v});
     }
-    json res = {{"object", object_json(obj_idx)}, {"part", part_json(obj, size_t(idxs.front()))}};
+    json res = {{"object", object_json(obj_idx)}, {"part", part_json(obj, size_t(idxs.front()), inst)}};
     if (!applied.empty())
         res["settings"] = applied;
     json notes = json::array();
@@ -1798,10 +1846,10 @@ json tool_add_hole(const json& args)
     }
     json parts = json::array();
     for (int i : idxs)
-        parts.push_back(part_json(obj, size_t(i)));
+        parts.push_back(part_json(obj, size_t(i), inst));
     json res = {{"object", object_json(obj_idx)}, {"parts", parts}, {"depth_mm", round2(depth)}};
     if (others_renumbered(obj, order_before))
-        warnings.push_back("Other parts' volume_index values changed (parts are sorted by type); call get_object_settings.");
+        res["notes"] = json::array({"Other parts' volume_index values changed (parts are sorted by type); call get_object_settings."});
     if (obj->instances.size() > 1)
         res["instance"] = inst;
     if (!warnings.empty())
