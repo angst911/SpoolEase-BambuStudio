@@ -1274,6 +1274,31 @@ bool arg_direction(const json& args, const char* key, Vec3d& out)
 double round2(double v) { return std::round(v * 100.) / 100.; }
 json   vec_json(const Vec3d& v) { return json::array({round2(v.x()), round2(v.y()), round2(v.z())}); }
 
+// "2.5", "10", "0.75": at most 2 decimals, no trailing zeros.
+std::string mm(double v)
+{
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f", round2(v));
+    std::string s = buf;
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+    return s == "-0" ? "0" : s;
+}
+
+// A cone cut off at height h: radius r0 at z = 0, r1 at z = h.
+TriangleMesh frustum(double r0, double r1, double h)
+{
+    indexed_triangle_set its = its_make_cylinder(r0, h, 2. * PI / 96.);
+    const float k = float(r1 / r0);
+    for (stl_vertex& v : its.vertices)
+        if (v.z() > float(h) * 0.5f) {
+            v.x() *= k;
+            v.y() *= k;
+        }
+    return TriangleMesh(std::move(its));
+}
+
+
 const Transform3d& instance_matrix(const ModelObject* obj) { return obj->instances.front()->get_matrix(); }
 
 json part_json(const ModelObject* obj, size_t i)
@@ -1362,6 +1387,21 @@ std::vector<RayHit> cast_line(const ModelObject* obj, const Vec3d& point, const 
         if (out.empty() || std::abs(h.t - out.back().t) > 1e-4 || h.enters != out.back().enters)
             out.push_back(h);
     return out;
+}
+
+// True when the line through p along dir runs through solid from the surface (within 1 mm of p)
+// to at least `depth` below it.
+bool solid_along(const ModelObject* obj, const Vec3d& p, const Vec3d& dir, double depth)
+{
+    const std::vector<RayHit> hits = cast_line(obj, p, dir);
+    for (size_t i = 0; i < hits.size(); ++i)
+        if (hits[i].enters && hits[i].t >= -1.0 && hits[i].t <= 1.0) {
+            for (size_t j = i + 1; j < hits.size(); ++j)
+                if (!hits[j].enters)
+                    return hits[j].t >= depth - 0.01;
+            return false;
+        }
+    return false;
 }
 
 // Adds `mesh` (already centred on the origin, in mm) to the object as `type`, with its world
@@ -1606,13 +1646,56 @@ json tool_add_hole(const json& args)
     } else if (!arg_number(args, "depth", depth) || depth <= 0.)
         return error("depth (mm) is required unless through is true.");
 
+    // Counterbore and countersink are checked before anything is built.
+    double cb_d = 0., cb_depth = 0., cs_d = 0., cs_depth = 0.;
+    if (const auto cb = args.find("counterbore"); cb != args.end() && !cb->is_null()) {
+        if (!cb->is_object() || !arg_number(*cb, "diameter", cb_d) || !arg_number(*cb, "depth", cb_depth) || cb_d <= d || cb_depth <= 0.)
+            return error("counterbore must be {diameter, depth} with diameter larger than the hole.");
+        if (cb_depth >= depth)
+            return error("The counterbore (" + mm(cb_depth) + " mm) must be shallower than the hole (" + mm(depth) + " mm).");
+    }
+    if (const auto cs = args.find("countersink"); cs != args.end() && !cs->is_null()) {
+        if (!cs->is_object() || !arg_number(*cs, "diameter", cs_d) || cs_d <= d)
+            return error("countersink must be {diameter} larger than the hole (90 degree cone).");
+        cs_depth = (cs_d - d) / 2.;
+        if (cs_depth >= depth)
+            return error("A 90 degree countersink from " + mm(cs_d) + " to " + mm(d) + " mm is " + mm(cs_depth) +
+                         " mm deep, as deep as the hole (" + mm(depth) + " mm). Make the hole deeper or the countersink smaller.");
+    }
+
     json warnings = json::array();
     if (!through && !std::isnan(exit)) {
         const double left = exit - depth;
         if (left < 0.)
-            warnings.push_back("The hole is deeper than the part here (" + std::to_string(round2(exit)) + " mm) and breaks through.");
+            warnings.push_back("The hole is deeper than the part here (" + mm(exit) + " mm) and breaks through.");
         else if (left < 0.8)
-            warnings.push_back("Only " + std::to_string(round2(left)) + " mm of material is left under the hole.");
+            warnings.push_back("Only " + mm(left) + " mm of material is left under the hole.");
+    }
+    // Side walls: sample lines parallel to the axis around each feature's rim.
+    {
+        const Vec3d u = dir.unitOrthogonal(), v = dir.cross(u);
+        struct Feature { const char* what; double r, depth; };
+        std::vector<Feature> features = {{"hole", (shape == "hex" ? d / std::sqrt(3.) : d / 2.), depth}};
+        if (cb_d > 0.) features.push_back({"counterbore", cb_d / 2., cb_depth});
+        if (cs_d > 0.) features.push_back({"countersink", cs_d / 2., std::min(0.5, cs_depth)});
+        const double check_depth_cap = through ? std::max(0., (std::isnan(exit) ? depth : exit) - 0.2) : 1e9;
+        std::string breaks, thin;
+        for (const Feature& f : features) {
+            const double fd = std::min(f.depth, check_depth_cap);
+            if (fd <= 0.) continue;
+            for (int k = 0; k < 8; ++k) {
+                const double a   = k * PI / 4.;
+                const Vec3d  off = u * std::cos(a) + v * std::sin(a);
+                if (breaks.empty() && !solid_along(obj, pos + off * f.r, dir, fd))
+                    breaks = f.what;
+                else if (thin.empty() && !solid_along(obj, pos + off * (f.r + 0.8), dir, fd))
+                    thin = f.what;
+            }
+        }
+        if (!breaks.empty())
+            warnings.push_back(std::string("The ") + breaks + " breaks out of the side of the part. Move it away from the edge or make it smaller.");
+        else if (!thin.empty())
+            warnings.push_back(std::string("Less than 0.8 mm of wall is left beside the ") + thin + ".");
     }
 
     const double lead = 0.5; // start above the surface so the opening is clean
@@ -1625,28 +1708,21 @@ json tool_add_hole(const json& args)
         TriangleMesh m(std::move(its));
         m.translate(0.f, 0.f, float(-h / 2.));
         pieces.emplace_back(std::move(m), pose_along(pos + dir * ((depth - lead) / 2.), dir));
-        names.push_back(std::string(shape == "hex" ? "Hex hole " : "Hole ") + std::to_string(round2(d)).substr(0, 5) + " mm");
+        names.push_back(std::string(shape == "hex" ? "Hex hole " : "Hole ") + mm(d) + " mm");
     }
-    double cb_d = 0., cb_depth = 0.;
-    if (const auto cb = args.find("counterbore"); cb != args.end() && !cb->is_null()) {
-        if (!cb->is_object() || !arg_number(*cb, "diameter", cb_d) || !arg_number(*cb, "depth", cb_depth) || cb_d <= d || cb_depth <= 0.)
-            return error("counterbore must be {diameter, depth} with diameter larger than the hole.");
+    if (cb_d > 0.) {
         const double h = cb_depth + lead;
         TriangleMesh m(its_make_cylinder(cb_d / 2., h, 2. * PI / 96.));
         m.translate(0.f, 0.f, float(-h / 2.));
         pieces.emplace_back(std::move(m), pose_along(pos + dir * ((cb_depth - lead) / 2.), dir));
-        names.push_back("Counterbore");
+        names.push_back("Counterbore " + mm(cb_d) + " mm");
     }
-    double cs_d = 0.;
-    if (const auto cs = args.find("countersink"); cs != args.end() && !cs->is_null()) {
-        if (!cs->is_object() || !arg_number(*cs, "diameter", cs_d) || cs_d <= d)
-            return error("countersink must be {diameter} larger than the hole (90 degree cone).");
-        // 90 degree cone: radius equals height. Its base sits `lead` above the surface.
-        const double r = cs_d / 2. + lead;
-        TriangleMesh m(its_make_cone(r, r, 2. * PI / 96.));
-        // its_make_cone: base at z = 0, apex at z = r; point the apex into the part.
+    if (cs_d > 0.) {
+        // 90 degree countersink, cut off where it reaches the hole: radius cs_d/2 at the surface
+        // (cs_d/2 + lead at `lead` above it) down to d/2 at cs_depth.
+        TriangleMesh m = frustum(cs_d / 2. + lead, d / 2., cs_depth + lead);
         pieces.emplace_back(std::move(m), pose_along(pos - dir * lead, dir));
-        names.push_back("Countersink");
+        names.push_back("Countersink " + mm(cs_d) + " mm");
     }
 
     std::vector<int> idxs;
@@ -1663,7 +1739,8 @@ json tool_add_hole(const json& args)
     json res = {{"object", object_json(obj_idx)}, {"parts", parts}, {"depth_mm", round2(depth)}};
     if (!warnings.empty())
         res["warnings"] = warnings;
-    res["note"] = "Holes are negative parts: they are cut out when slicing. Check them with render_plate or a slice; undo removes them.";
+    res["note"] = "Holes are negative parts, cut out when slicing. render_plate shows only solid parts, so check holes in a slice "
+                  "(get_slice_result, or the preview); undo removes them.";
     return res;
 }
 
@@ -1677,8 +1754,11 @@ json tool_edit_part(const json& args)
         return error(err);
     ModelObject* obj = plater()->model().objects[obj_idx];
     int vi = -1;
-    if (!arg_int(args, "volume_index", vi) || vi < 0 || vi >= int(obj->volumes.size()))
-        return error("volume_index is required (0 to " + std::to_string(int(obj->volumes.size()) - 1) + ", see get_object_settings).");
+    if (!arg_int(args, "volume_index", vi))
+        return error("volume_index is required (see get_object_settings).");
+    if (vi < 0 || vi >= int(obj->volumes.size()))
+        return error("volume_index " + std::to_string(vi) + " does not exist; this object's parts are 0 to " +
+                     std::to_string(int(obj->volumes.size()) - 1) + ".");
     ModelVolume* v = obj->volumes[vi];
     if (obj->is_cut() && (v->is_model_part() || v->is_negative_volume()))
         return error("Parts of a cut object cannot be edited over MCP.");
@@ -1765,8 +1845,11 @@ json tool_delete_part(const json& args)
         return error(err);
     ModelObject* obj = plater()->model().objects[obj_idx];
     int vi = -1;
-    if (!arg_int(args, "volume_index", vi) || vi < 0 || vi >= int(obj->volumes.size()))
-        return error("volume_index is required (0 to " + std::to_string(int(obj->volumes.size()) - 1) + ", see get_object_settings).");
+    if (!arg_int(args, "volume_index", vi))
+        return error("volume_index is required (see get_object_settings).");
+    if (vi < 0 || vi >= int(obj->volumes.size()))
+        return error("volume_index " + std::to_string(vi) + " does not exist; this object's parts are 0 to " +
+                     std::to_string(int(obj->volumes.size()) - 1) + ".");
     const ModelVolume* v = obj->volumes[vi];
     if (obj->is_cut())
         return error("Parts of a cut object cannot be deleted over MCP.");
