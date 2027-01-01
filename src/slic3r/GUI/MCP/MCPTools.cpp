@@ -764,14 +764,23 @@ json tool_get_warnings(const json& args)
 
 // Bambu Studio marks a preset compatible while a project has it selected, even when it names other printers, so check
 // its compatible_printers / condition against the selected printer directly as well.
-bool compatible_now(const PresetCollection& coll, const Preset& p)
+bool compatible_now(const PresetCollection& coll, const Preset& p, const Preset* printer = nullptr)
 {
-    if (!p.is_compatible)
+    if (!printer && !p.is_compatible)
         return false;
     if (p.type != Preset::TYPE_PRINT && p.type != Preset::TYPE_FILAMENT)
         return true;
     const PresetBundle& bundle = *wxGetApp().preset_bundle;
-    return is_compatible_with_printer(coll.get_preset_with_vendor_profile(p), bundle.printers.get_edited_preset_with_vendor_profile());
+    const Preset&       pr     = printer ? *printer : bundle.printers.get_edited_preset();
+    // An explicit printer list must name the printer or the system preset it is based on.
+    if (const auto* cp = p.config.option<ConfigOptionStrings>("compatible_printers"); cp && !cp->values.empty() && !p.is_default) {
+        const auto& v     = cp->values;
+        const auto  named = [&v](const std::string& n) { return !n.empty() && std::find(v.begin(), v.end(), n) != v.end(); };
+        const Preset* parent = bundle.printers.get_preset_parent(pr);
+        if (!named(pr.name) && !named(pr.inherits()) && !(parent && named(parent->name)))
+            return false;
+    }
+    return is_compatible_with_printer(coll.get_preset_with_vendor_profile(p), bundle.printers.get_preset_with_vendor_profile(pr));
 }
 
 json tool_list_presets(const json& args)
@@ -1162,17 +1171,20 @@ json tool_open_project(const json& args)
     json incompatible = json::array();
     {
         PresetBundle& bundle = *wxGetApp().preset_bundle;
-        auto flag = [&incompatible](const std::string& what, const PresetCollection& coll, const Preset* pr) {
-            if (pr && !compatible_now(coll, *pr)) {
+        // By name: right after loading, the edited printer and the stored compatible flags may not be updated yet.
+        const Preset* printer = bundle.printers.find_preset(selected["printer"].get<std::string>());
+        auto flag = [&incompatible, printer](const std::string& what, const PresetCollection& coll, const Preset* pr) {
+            if (pr && !compatible_now(coll, *pr, printer)) {
                 json j = {{"preset", what}, {"name", pr->name}};
                 if (const auto* cp = pr->config.option<ConfigOptionStrings>("compatible_printers"); cp && !cp->values.empty())
                     j["compatible_printers"] = cp->values;
                 incompatible.push_back(j);
             }
         };
-        flag("process", bundle.prints, &bundle.prints.get_selected_preset());
-        for (size_t i = 0; i < bundle.filament_presets.size(); ++i)
-            flag("filament slot " + std::to_string(i + 1), bundle.filaments, bundle.filaments.find_preset(bundle.filament_presets[i]));
+        flag("process", bundle.prints, bundle.prints.find_preset(selected["process"].get<std::string>()));
+        for (size_t i = 0; i < selected["filaments"].size(); ++i)
+            flag("filament slot " + std::to_string(i + 1), bundle.filaments,
+                 bundle.filaments.find_preset(selected["filaments"][i]["preset"].get<std::string>()));
     }
     json warnings = json::array();
     if (!replaced.empty()) {
@@ -2124,6 +2136,30 @@ std::vector<Vec3d> footprint_centers(const ModelObject* obj, const std::vector<s
     return c;
 }
 
+// Changes an instance's matrix directly. Bambu Studio's set_scaling_factor/set_rotation rebuild the matrix from a
+// decomposition that is wrong for mirrored and rotated instances (it drops the rotation and the mirror).
+void set_instance_linear(ModelInstance* mi, const Matrix3d& linear)
+{
+    Transform3d m  = mi->get_matrix();
+    m.linear()     = linear;
+    mi->set_transformation(Geometry::Transformation(m));
+}
+
+// Rotation (degrees), scale along the object's own axes and mirror, read from the matrix itself.
+void decompose(const ModelInstance* mi, Vec3d& rotation_deg, Vec3d& scale, bool& mirrored)
+{
+    Matrix3d L = mi->get_matrix(true).linear();
+    mirrored   = L.determinant() < 0.;
+    if (mirrored)
+        L.col(0) = -L.col(0);
+    for (int i = 0; i < 3; ++i) {
+        scale[i] = L.col(i).norm();
+        if (scale[i] > 1e-12)
+            L.col(i) /= scale[i];
+    }
+    rotation_deg = Geometry::extract_euler_angles(L) / DEG;
+}
+
 // After a rotation or scale: centre each instance's footprint on its target, put it on the bed, refresh the plates.
 void settle_instances(int obj_idx, const std::vector<size_t>& insts, const std::vector<Vec3d>& centers)
 {
@@ -2147,11 +2183,17 @@ json placed_json(int obj_idx, const std::vector<size_t>& insts)
     json               list = json::array();
     for (size_t k : insts) {
         const BoundingBoxf3 bb = obj->instance_bounding_box(k);
-        list.push_back({{"instance", int(k)},
-                        {"rotation_deg", vec_json(obj->instances[k]->get_rotation() / DEG)},
-                        {"scale", vec_json(obj->instances[k]->get_scaling_factor())},
-                        {"size_mm", vec_json(bb.size())},
-                        {"center_mm", vec_json(bb.center())}});
+        Vec3d               rot, scale;
+        bool                mirrored = false;
+        decompose(obj->instances[k], rot, scale, mirrored);
+        json j = {{"instance", int(k)},
+                  {"rotation_deg", vec_json(rot)},
+                  {"scale", vec_json(scale)},
+                  {"size_mm", vec_json(bb.size())},
+                  {"center_mm", vec_json(bb.center())}};
+        if (mirrored)
+            j["mirrored"] = true;
+        list.push_back(j);
     }
     json res   = {{"object", object_json(obj_idx)}, {"instances", list}};
     const int plate = plates().find_instance(obj_idx, int(insts.front()));
@@ -2170,7 +2212,7 @@ void rotate_instances(int obj_idx, const std::vector<size_t>& insts, const std::
     const std::vector<Vec3d> old = centers ? *centers : footprint_centers(obj, insts);
     plater()->take_snapshot(step);
     for (size_t j = 0; j < insts.size(); ++j)
-        obj->instances[insts[j]]->rotate(rots[j]);
+        set_instance_linear(obj->instances[insts[j]], rots[j] * obj->instances[insts[j]]->get_matrix(true).linear());
     settle_instances(obj_idx, insts, old);
 }
 
@@ -2345,7 +2387,7 @@ json tool_scale_object(const json& args)
     const std::vector<Vec3d> old = footprint_centers(obj, insts);
     plater()->take_snapshot("Scale object (MCP)");
     for (size_t k : insts)
-        obj->instances[k]->set_scaling_factor(obj->instances[k]->get_scaling_factor().cwiseProduct(f));
+        set_instance_linear(obj->instances[k], obj->instances[k]->get_matrix(true).linear() * f.asDiagonal());
     settle_instances(obj_idx, insts, old);
     json res = placed_json(obj_idx, insts);
     if (has_f)
