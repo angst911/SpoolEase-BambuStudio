@@ -8,6 +8,7 @@
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/DeviceManager.hpp"
 #include "slic3r/GUI/DeviceCore/DevCalib.h"
+#include "slic3r/GUI/DeviceCore/DevConfigUtil.h"
 #include "slic3r/GUI/DeviceCore/DevExtruderSystem.h"
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
 #include "slic3r/GUI/DeviceCore/DevNozzleSystem.h"
@@ -360,7 +361,10 @@ PlanResult plan(MachineObject* obj, const std::vector<KSlotUse>& uses)
         row.diameter    = extders ? extders->GetNozzleDiameter(ext) : 0.f;
         row.volume_type = flow == NozzleFlowType::NONE_FLOWTYPE ? -1 : int(DevNozzle::ToNozzleVolumeType(flow));
         const std::string nozzle_id = std::string("H") + flow_letter(flow) + "00-" + diameter_text(row.diameter);
-        row.nozzle_text = (multi ? std::string(ext == MAIN_EXTRUDER_ID ? "right" : "left") + " nozzle " : std::string("nozzle ")) + nozzle_id;
+        // The printer model's own name for the nozzle: "left"/"right" on the H2 family,
+        // "main"/"auxiliary" on the X2D (where extruder 1, the left one, is the main nozzle).
+        row.nozzle_text = (multi ? DevPrinterConfigUtil::get_toolhead_display_name(obj->printer_type, ext, ToolHeadComponent::Nozzle, ToolHeadNameCase::LowerCase)
+                                 : std::string("nozzle")) + " " + nozzle_id;
 
         if (dtype == NozzleDiameterType::NONE_DIAMETER_TYPE) {
             row.why = "the printer has not reported the nozzle size";
