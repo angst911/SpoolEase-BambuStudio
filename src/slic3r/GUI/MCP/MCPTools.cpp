@@ -1172,7 +1172,7 @@ json tool_open_project(const json& args)
     {
         PresetBundle& bundle = *wxGetApp().preset_bundle;
         // By name: right after loading, the edited printer and the stored compatible flags may not be updated yet.
-        const Preset* printer = bundle.printers.find_preset(selected["printer"].get<std::string>());
+        const Preset* printer = bundle.printers.find_preset(selected["printer"].get<std::string>(), false, true);
         auto flag = [&incompatible, printer](const std::string& what, const PresetCollection& coll, const Preset* pr) {
             if (pr && !compatible_now(coll, *pr, printer)) {
                 json j = {{"preset", what}, {"name", pr->name}};
@@ -1181,10 +1181,12 @@ json tool_open_project(const json& args)
                 incompatible.push_back(j);
             }
         };
-        flag("process", bundle.prints, bundle.prints.find_preset(selected["process"].get<std::string>()));
+        // real = true: for the selected preset find_preset otherwise returns the edited copy, which now holds the
+        // project's config (for filaments without compatible_printers), not the installed preset's.
+        flag("process", bundle.prints, bundle.prints.find_preset(selected["process"].get<std::string>(), false, true));
         for (size_t i = 0; i < selected["filaments"].size(); ++i)
             flag("filament slot " + std::to_string(i + 1), bundle.filaments,
-                 bundle.filaments.find_preset(selected["filaments"][i]["preset"].get<std::string>()));
+                 bundle.filaments.find_preset(selected["filaments"][i]["preset"].get<std::string>(), false, true));
     }
     json warnings = json::array();
     if (!replaced.empty()) {
