@@ -762,6 +762,18 @@ json tool_get_warnings(const json& args)
 // Tools: presets
 // ---------------------------------------------------------------------------------------------
 
+// Bambu Studio marks a preset compatible while a project has it selected, even when it names other printers, so check
+// its compatible_printers / condition against the selected printer directly as well.
+bool compatible_now(const PresetCollection& coll, const Preset& p)
+{
+    if (!p.is_compatible)
+        return false;
+    if (p.type != Preset::TYPE_PRINT && p.type != Preset::TYPE_FILAMENT)
+        return true;
+    const PresetBundle& bundle = *wxGetApp().preset_bundle;
+    return is_compatible_with_printer(coll.get_preset_with_vendor_profile(p), bundle.printers.get_edited_preset_with_vendor_profile());
+}
+
 json tool_list_presets(const json& args)
 {
     std::string type, query;
@@ -785,7 +797,10 @@ json tool_list_presets(const json& args)
     json out     = json::array();
     int  matched = 0;
     for (const Preset& p : coll->get_presets()) {
-        if (p.is_default || !p.is_visible || (!include_incompatible && !p.is_compatible))
+        if (p.is_default || !p.is_visible)
+            continue;
+        const bool compatible = compatible_now(*coll, p);
+        if (!include_incompatible && !compatible)
             continue;
         const std::string lname = boost::algorithm::to_lower_copy(p.name);
         bool              ok    = true;
@@ -802,7 +817,7 @@ json tool_list_presets(const json& args)
         json j = {{"name", p.name}, {"kind", p.is_system ? "system" : p.is_project_embedded ? "project" : "user"}};
         if (type == "filament" && p.config.has("filament_type"))
             j["filament_type"] = p.config.opt_string("filament_type", 0u);
-        if (!p.is_compatible) {
+        if (!compatible) {
             j["compatible"] = false;
             // Why: the printers it is limited to, or its condition, against the selected printer.
             if (const auto* cp = p.config.option<ConfigOptionStrings>("compatible_printers"); cp && !cp->values.empty())
@@ -1147,17 +1162,17 @@ json tool_open_project(const json& args)
     json incompatible = json::array();
     {
         PresetBundle& bundle = *wxGetApp().preset_bundle;
-        auto flag = [&incompatible](const std::string& what, const Preset* pr) {
-            if (pr && !pr->is_compatible) {
+        auto flag = [&incompatible](const std::string& what, const PresetCollection& coll, const Preset* pr) {
+            if (pr && !compatible_now(coll, *pr)) {
                 json j = {{"preset", what}, {"name", pr->name}};
                 if (const auto* cp = pr->config.option<ConfigOptionStrings>("compatible_printers"); cp && !cp->values.empty())
                     j["compatible_printers"] = cp->values;
                 incompatible.push_back(j);
             }
         };
-        flag("process", &bundle.prints.get_selected_preset());
+        flag("process", bundle.prints, &bundle.prints.get_selected_preset());
         for (size_t i = 0; i < bundle.filament_presets.size(); ++i)
-            flag("filament slot " + std::to_string(i + 1), bundle.filaments.find_preset(bundle.filament_presets[i]));
+            flag("filament slot " + std::to_string(i + 1), bundle.filaments, bundle.filaments.find_preset(bundle.filament_presets[i]));
     }
     json warnings = json::array();
     if (!replaced.empty()) {
