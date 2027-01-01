@@ -4849,5 +4849,78 @@ bool Slic3r::GUI::StyleNameEditDialog::check_empty_or_iillegal_character(const s
     if (name.find_first_of(' ') != std::string::npos) { return true; }
     return false;
 }
+bool GLGizmoText::mcp_create_text(int object_idx, int instance_idx, int volume_idx, const Vec3d &hit_world, const Vec3d &normal_world,
+                                  const McpTextParams &p, std::string &err)
+{
+    if (m_parent.get_gizmos_manager().get_current_type() == GLGizmosManager::Text) {
+        err = "The Text tool is open; close it first.";
+        return false;
+    }
+    Selection &selection = m_parent.get_selection();
+    const ModelObjectPtrs &objects = selection.get_model()->objects;
+    if (object_idx < 0 || object_idx >= int(objects.size()) || instance_idx < 0 || instance_idx >= int(objects[object_idx]->instances.size()) ||
+        volume_idx < 0 || volume_idx >= int(objects[object_idx]->volumes.size())) {
+        err = "Invalid object, instance or part.";
+        return false;
+    }
+    selection.add_instance(unsigned(object_idx), unsigned(instance_idx), true);
+
+    // Same start as on_shortcut_key(), then the caller's settings instead of the style's defaults.
+    reset_text_info();
+    m_is_direct_create_text = false;
+    if (!p.font.empty() && !select_facename(wxString::FromUTF8(p.font.c_str()), false)) {
+        err = "Bambu Studio's Text tool could not use the font '" + p.font + "'.";
+        return false;
+    }
+    m_text = p.text;
+    FontProp &fp  = m_style_manager.get_font_prop();
+    fp.size_in_mm = p.size;
+    m_font_size   = p.size;
+    m_thickness   = p.depth;
+    m_embeded_depth = p.embed_depth;
+    m_bold   = p.bold;
+    update_default_boldness();
+    m_italic = p.italic;
+    update_default_italic();
+    m_text_gap  = p.char_gap;
+    fp.char_gap = static_cast<int>(m_text_gap);
+    m_line_gap  = p.line_gap;
+    set_style_line_gap(m_style_manager, m_line_gap);
+    if (p.align >= 0)
+        fp.align.first = FontProp::HorizontalAlign(p.align);
+    m_surface_type = TextInfo::TextType(p.surface_type);
+    if (!process(false, std::nullopt, false)) {
+        err = "Bambu Studio's Text tool has no usable font, or the text is empty.";
+        return false;
+    }
+
+    m_object_idx = object_idx;
+    ModelObject *mo = objects[object_idx];
+    update_trafo_matrices();
+    m_c->update(get_requirements());
+    if (volume_idx >= int(m_trafo_matrices.size())) {
+        err = "The part was not found.";
+        return false;
+    }
+    const Transform3d       &vt = m_trafo_matrices[volume_idx];
+    Geometry::Transformation tran(vt);
+    const Vec3d              n  = normal_world.normalized();
+    m_rr = {Vec2d::Zero(), volume_idx, (vt.inverse() * hit_world).cast<float>(),
+            (tran.get_matrix_no_offset().inverse() * n).normalized().cast<float>()};
+    Transform3d surface_trmat = create_transformation_onto_surface(hit_world, n, UP_LIMIT);
+    if (std::abs(p.rotation_deg) > 1e-9)
+        surface_trmat = surface_trmat * Eigen::AngleAxisd(Geometry::deg2rad(p.rotation_deg), Vec3d::UnitZ());
+    m_text_tran_in_object.set_from_transform(mo->instances[instance_idx]->get_matrix().inverse() * surface_trmat);
+    m_text_position_in_world = hit_world;
+    m_text_normal_in_world   = n.cast<float>();
+    m_need_update_text       = true;
+    m_volume_idx             = -1;
+    if (!generate_text_volume()) {
+        err = "Bambu Studio's Text tool could not place the text there.";
+        return false;
+    }
+    return true;
+}
+
 } // namespace GUI
 } // namespace Slic3r
