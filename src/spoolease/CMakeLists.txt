@@ -55,6 +55,8 @@ set(SLIC3R_GUI_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/SpoolEaseDeviceWeb.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/SpoolEaseFilamentTooltips.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/SpoolEaseFilamentTooltips.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/SpoolEaseKValues.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/SpoolEaseKValues.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/SpoolEaseSlicerWebSocket.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/SpoolEaseSlicerWebSocket.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/SpoolEaseWebPage.cpp

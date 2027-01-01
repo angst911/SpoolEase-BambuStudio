@@ -1061,4 +1061,23 @@ void start_automatic_backup_scheduler()
     scheduler.start();
 }
 
+bool fetch_store_backup(std::string& data, std::string& error)
+{
+    const std::optional<ConsoleConfig> config = console_config(false, "store backup fetch");
+    if (!config.has_value()) {
+        error = "SpoolEase is not set up.";
+        return false;
+    }
+
+    std::atomic_bool cancel{false};
+    DownloadResult result = download_backup_to_memory(*config, cancel);
+    if (!result.ok) {
+        error = result.error;
+        return false;
+    }
+
+    data = std::move(result.data);
+    return true;
+}
+
 }} // namespace Slic3r::SpoolEase

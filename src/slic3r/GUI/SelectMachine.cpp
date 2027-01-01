@@ -68,6 +68,7 @@
 #include "BindDialog.hpp"
 #include "libslic3r/Log.hpp"
 #include "spoolease/SpoolEasePrintDialogUi.hpp"
+#include "spoolease/SpoolEaseKValues.hpp"
 
 // definitions
 #define S_RACK_NOZZLE_OFFSET_CALI_WARNING _L(\
@@ -1097,6 +1098,8 @@ SelectMachineDialog::SelectMachineDialog(Plater *plater)
     m_scroll_sizer->Add(m_change_filament_times_sizer, 0,wxLEFT|wxRIGHT, FromDIP(15));
     // m_scroll_sizer->Add(m_link_edit_nozzle, 0, wxLEFT|wxRIGHT, FromDIP(15));
     m_scroll_sizer->Add(suggestion_sizer, 0, wxLEFT|wxRIGHT|wxEXPAND, FromDIP(15));
+    m_spoolease_k_panel = new SpoolEase::KValuesPanel(m_scroll_area);
+    m_scroll_sizer->Add(m_spoolease_k_panel, 0, wxLEFT|wxRIGHT|wxTOP|wxEXPAND, FromDIP(15));
     m_scroll_sizer->Add(0, 0, 0, wxTOP, FromDIP(10));
     m_scroll_sizer->Add(m_warn_when_drying_sizer, 0, wxLEFT|wxRIGHT, FromDIP(15));
     m_scroll_sizer->Add(sizer_split_options, 1, wxEXPAND|wxLEFT|wxRIGHT, FromDIP(15));
@@ -3654,6 +3657,11 @@ void SelectMachineDialog::on_send_print()
         return;
     }
 
+    if (m_spoolease_k_panel) {
+        const int k_sent = m_spoolease_k_panel->apply(obj_, spoolease_k_uses(), spoolease_printer_calibrates());
+        BOOST_LOG_TRIVIAL(info) << "print_job: SpoolEase K selections sent = " << k_sent;
+    }
+
     BOOST_LOG_TRIVIAL(info) << "print_job: for send task, current " << KV(log_key::dev_id, m_printer_last_select) << std::endl;
     show_status(PrintDialogStatus::PrintStatusSending);
 
@@ -4482,9 +4490,42 @@ void SelectMachineDialog::update_by_obj(MachineObject* obj_)
     update_option_dynamic_state(obj_);
     update_show_status(obj_);
     update_print_status_msg();
+    if (m_spoolease_k_panel && m_spoolease_k_panel->due() && m_spoolease_k_panel->update(obj_, spoolease_k_uses(), spoolease_printer_calibrates())) {
+        m_scroll_area->Layout();
+        update_scroll_area_size();
+    }
     //update_scroll_area_size();/*STUDIO-12867 the page maybe blank in some platform. FIXME*/
 
     refresh_print_time(obj_);
+}
+
+std::vector<SpoolEase::KSlotUse> SelectMachineDialog::spoolease_k_uses() const
+{
+    std::vector<SpoolEase::KSlotUse> uses;
+    if (m_print_type != PrintFromType::FROM_NORMAL || !m_plater)
+        return uses;
+
+    PartPlate* plate = m_plater->get_partplate_list().get_plate(m_print_plate_idx);
+    if (!plate)
+        return uses;
+
+    const DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
+    for (const FilamentInfo& f : m_ams_mapping_result) {
+        if (f.tray_id < 0 || f.ams_id.empty())
+            continue;
+        SpoolEase::KSlotUse use;
+        use.ams_id   = f.ams_id;
+        use.slot_id  = f.slot_id;
+        use.extruder = plate->get_physical_extruder_by_filament_id(config, f.id + 1);
+        uses.push_back(use);
+    }
+    return uses;
+}
+
+bool SelectMachineDialog::spoolease_printer_calibrates()
+{
+    auto it = m_checkbox_list.find("flow_cali");
+    return it != m_checkbox_list.end() && it->second && it->second->IsShown() && it->second->getValue() == "on";
 }
 
 void SelectMachineDialog::on_selection_changed(wxCommandEvent &event)

@@ -60,6 +60,8 @@ namespace Slic3r{
     struct GCodeProcessorResult;
 }
 
+namespace Slic3r { namespace SpoolEase { class KValuesPanel; struct KSlotUse; } }
+
 namespace Slic3r { namespace GUI {
 
 std::string get_nozzle_volume_type_cloud_string(NozzleVolumeType nozzle_volume_type);
@@ -346,6 +348,7 @@ private:
 
     std::unordered_map<string, PrintOption*> m_checkbox_list;
     std::list<PrintOption*>                  m_checkbox_list_order;
+    SpoolEase::KValuesPanel*                 m_spoolease_k_panel{nullptr};
 
     std::shared_ptr<int>                m_token = std::make_shared<int>(0);
     std::vector<MachineObject*>         m_list;
@@ -507,6 +510,8 @@ public:
     void reset_ams_material();
 
     void update_by_obj(MachineObject* obj_ = nullptr);
+    std::vector<SpoolEase::KSlotUse> spoolease_k_uses() const;
+    bool spoolease_printer_calibrates();
     void update_show_status(MachineObject* obj_ = nullptr);
 
     bool CheckErrorRackStatus(MachineObject* obj_);//return true if no errors
