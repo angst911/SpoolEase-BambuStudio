@@ -2752,12 +2752,12 @@ json tool_cut_object(const json& args)
         // As the Cut tool does: connector positions are plate directions relative to the instance's offset.
         obj->cut_connectors.clear();
         for (const Conn& c : conns) {
-            CutConnector cc(c.p - off, rot, float(c.d / 2.), float(c.h), float(c.c), float(c.hc), c.a);
-            if (c.a.type == CutConnectorType::Dowel) {
-                if (c.a.style == CutConnectorStyle::Prizm)
-                    cc.height *= 2.f;
+            // The hole grows by height_tolerance split over its two ends, so pass twice the clearance wanted at the bottom.
+            // A dowel's height is its whole length, centred on the plane (the Cut tool doubles its own half-length value).
+            CutConnector cc(c.p - off, rot, float(c.d / 2.), float(c.h), float(c.c), float(2. * c.hc), c.a);
+            if (c.a.type == CutConnectorType::Dowel)
                 ++dowels;
-            } else
+            else
                 cc.pos += normal * 0.5 * double(cc.height);
             obj->cut_connectors.push_back(cc);
         }
@@ -2766,7 +2766,6 @@ json tool_cut_object(const json& args)
     ModelObjectCutAttributes attributes = only_if(keep_upper, ModelObjectCutAttribute::KeepUpper) |
                                           only_if(keep_lower, ModelObjectCutAttribute::KeepLower) |
                                           only_if(as_parts, ModelObjectCutAttribute::CutToParts) |
-                                          only_if(flip_upper, ModelObjectCutAttribute::FlipUpper) |
                                           only_if(flip_upper, ModelObjectCutAttribute::PlaceOnCutUpper) |
                                           only_if(place_lower, ModelObjectCutAttribute::PlaceOnCutLower) |
                                           only_if(dowels > 0, ModelObjectCutAttribute::CreateDowels) |
@@ -2863,14 +2862,17 @@ json tool_split_object(const json& args)
     if (!splittable && obj->volumes.size() < 2)
         return error("The object is one connected piece; there is nothing to split.");
     const std::set<long long> before = object_ids();
+    const bool one_part = obj->volumes.size() == 1;
     list->select_item([list, obj_idx]() { return list->GetModel()->GetItemById(obj_idx); });
     plater()->split_object(obj, true);
     json pieces = new_objects_json(before);
     if (pieces.empty())
         return error("Bambu Studio could not split the object (it is one connected piece).");
+    // Bambu Studio splits a one-part object into parts first, as its own undo step.
     return {{"pieces", pieces},
-            {"notes", json::array({"The object is replaced by these objects, in place. Modifiers and negative parts are dropped, as in "
-                                   "Bambu Studio's own split. undo reverts."})}};
+            {"undo_steps", one_part ? 2 : 1},
+            {"notes", json::array({std::string("The object is replaced by these objects, in place. Modifiers and negative parts are dropped, as "
+                                               "in Bambu Studio's own split. To revert: undo with steps ") + (one_part ? "2." : "1.")})}};
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3100,12 +3102,13 @@ void append_tool_definitions(json& tools)
                 {"margin_mm", {{"type", "number"}, {"minimum", 0}, {"maximum", 50}}}, {"apply", {{"type", "boolean"}}}}));
     add("cut_object", "Cuts an object with a plane, like the Cut tool: at height (mm above the bed, horizontal), or through point "
                       "[x, y, z] with normal (default up; the upper piece is on the side the normal points to). keep both (default), "
-                      "upper or lower. flip_upper (default true) lays the upper piece on its cut face; place_lower_on_cut lays the "
+                      "upper or lower. flip_upper (default true) lays the upper piece on its cut face (false keeps it upright as it was); place_lower_on_cut lays the "
                       "lower one on its cut face (for slanted cuts). as_parts keeps both halves as parts of one object. connectors "
                       "(needs keep both) joins the pieces: [{type plug|dowel|snap, shape circle|square|hexagon|triangle, style "
-                      "prism|frustum, position [x, y, z] on the cut face (default: point), diameter (default 5), depth (plug height or "
-                      "dowel length; default 5 / 10), clearance (mm added to the hole radius, default 0.1), depth_clearance (default "
-                      "0.2)}]. Warns when a connector is near the edge or too deep for the piece. Replaces the object with the pieces; undoable.",
+                      "prism|frustum (frustum is a cone), position [x, y, z] on the cut face (default: point), diameter (default 5; across "
+                      "the corners for square, hexagon and triangle), depth (plug height, or the dowel's whole length centred on the "
+                      "cut; default 5 / 10), clearance (mm added to the hole radius, default 0.1), depth_clearance (mm extra at the "
+                      "bottom of each hole, default 0.2)}]. Plugs are printed on the lower piece, with the pocket in the upper one. Warns when a connector is near the edge or too deep for the piece. Replaces the object with the pieces; undoable.",
         schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
                 {"height", {{"type", "number"}}}, {"point", k_vec3}, {"normal", k_dir},
                 {"keep", {{"type", "string"}, {"enum", {"both", "upper", "lower"}}}},
