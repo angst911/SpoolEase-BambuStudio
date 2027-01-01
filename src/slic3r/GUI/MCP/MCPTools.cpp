@@ -31,6 +31,7 @@
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/Selection.hpp"
 #include "slic3r/GUI/Tab.hpp"
+#include "libslic3r/CutUtils.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
@@ -1187,6 +1188,25 @@ json tool_open_project(const json& args)
         for (size_t i = 0; i < selected["filaments"].size(); ++i)
             flag("filament slot " + std::to_string(i + 1), bundle.filaments,
                  bundle.filaments.find_preset(selected["filaments"][i]["preset"].get<std::string>(), false, true));
+        // Embedded copies: the project's config often has no printer list (filaments never do), so check the installed
+        // preset of the same name when there is one, and say when there is nothing to check against.
+        for (json& e : from_file) {
+            const std::string what = e["preset"].get<std::string>();
+            if (what == "printer" ||
+                std::any_of(incompatible.begin(), incompatible.end(), [&what](const json& j) { return j["preset"] == what; }))
+                continue;
+            PresetCollection& coll = what == "process" ? (PresetCollection&) bundle.prints : (PresetCollection&) bundle.filaments;
+            const Preset* copy = coll.find_preset(e["selected"].get<std::string>(), false, true);
+            const Preset* base = coll.find_preset(e["name"].get<std::string>(), false, true);
+            const auto*   list = copy ? copy->config.option<ConfigOptionStrings>("compatible_printers") : nullptr;
+            if (base && !compatible_now(coll, *base, printer)) {
+                json j = {{"preset", what}, {"name", copy ? copy->name : e["selected"].get<std::string>()}, {"checked_against", base->name}};
+                if (const auto* cp = base->config.option<ConfigOptionStrings>("compatible_printers"); cp && !cp->values.empty())
+                    j["compatible_printers"] = cp->values;
+                incompatible.push_back(j);
+            } else if (!base && !(list && !list->values.empty()))
+                e["compatibility"] = "unknown: the copy names no printers and no installed preset has this name";
+        }
     }
     json warnings = json::array();
     if (!replaced.empty()) {
@@ -1231,8 +1251,6 @@ json tool_save_project(const json& args)
             return error("The project has not been saved yet. Give file_path.");
         path = fs::path(current.ToStdWstring());
     }
-    if (p->model().objects.empty())
-        return error("The project has no objects; there is nothing to save.");
 
     if (p->export_3mf(path, SaveStrategy::SplitModel | SaveStrategy::ShareMesh) < 0)
         return error("Saving failed. Check that the folder is writable and the file is not open elsewhere.");
@@ -1244,7 +1262,10 @@ json tool_save_project(const json& args)
         wxGetApp().update_saved_preset_from_current_preset();
         p->reset_project_dirty_after_save();
     }
-    return {{"saved", u8(path)}, {"as_copy", as_copy}};
+    json res = {{"saved", u8(path)}, {"as_copy", as_copy}};
+    if (p->model().objects.empty())
+        res["note"] = "The project has no objects; the file holds the printer, process and filament slots only.";
+    return res;
 }
 
 json tool_export_gcode(const json& args)
@@ -2527,6 +2548,332 @@ json tool_find_fit(const json& args)
 }
 
 // ---------------------------------------------------------------------------------------------
+// Tools: cut and split
+// ---------------------------------------------------------------------------------------------
+
+// How far solid extends from p along +dir (up) and -dir (down); false when p is not inside solid.
+bool solid_span_at(const ModelObject* obj, const Vec3d& p, const Vec3d& dir, int inst, double& up, double& down)
+{
+    const std::vector<RayHit> hits = cast_line(obj, p, dir, inst);
+    for (size_t i = 0; i < hits.size(); ++i) {
+        if (!hits[i].enters)
+            continue;
+        size_t j = i + 1;
+        while (j < hits.size() && hits[j].enters) ++j;
+        if (j == hits.size())
+            return false;
+        if (hits[i].t <= 0. && hits[j].t >= 0.) {
+            up   = hits[j].t;
+            down = -hits[i].t;
+            return true;
+        }
+        i = j;
+    }
+    return false;
+}
+
+json new_objects_json(const std::set<long long>& before)
+{
+    json out = json::array();
+    const Model& model = plater()->model();
+    for (size_t i = 0; i < model.objects.size(); ++i)
+        if (!before.count((long long) model.objects[i]->id().id)) {
+            json j = object_json(int(i));
+            size_t open = 0;
+            for (const ModelVolume* v : model.objects[i]->volumes)
+                if (v->is_model_part())
+                    open += its_num_open_edges(v->mesh().its);
+            if (open > 0)
+                j["open_edges"] = open;
+            out.push_back(j);
+        }
+    return out;
+}
+
+std::set<long long> object_ids()
+{
+    std::set<long long> ids;
+    for (const ModelObject* o : plater()->model().objects)
+        ids.insert((long long) o->id().id);
+    return ids;
+}
+
+bool parse_connector(const json& c, CutConnectorAttributes& a, double& diameter, double& depth, double& clearance,
+                     double& depth_clearance, Vec3d& pos, bool& has_pos, std::string& err)
+{
+    static const std::map<std::string, CutConnectorType>  types  = {{"plug", CutConnectorType::Plug}, {"dowel", CutConnectorType::Dowel},
+                                                                    {"snap", CutConnectorType::Snap}};
+    static const std::map<std::string, CutConnectorShape> shapes = {{"circle", CutConnectorShape::Circle}, {"square", CutConnectorShape::Square},
+                                                                    {"hexagon", CutConnectorShape::Hexagon}, {"triangle", CutConnectorShape::Triangle}};
+    static const std::map<std::string, CutConnectorStyle> styles = {{"prism", CutConnectorStyle::Prizm}, {"frustum", CutConnectorStyle::Frustum}};
+    if (!c.is_object()) {
+        err = "Each connector must be an object, e.g. {\"type\": \"plug\", \"position\": [x, y, z]}.";
+        return false;
+    }
+    auto pick = [&](const char* key, auto& map, auto& out) {
+        if (const auto it = c.find(key); it != c.end()) {
+            const auto m = it->is_string() ? map.find(it->template get<std::string>()) : map.end();
+            if (m == map.end()) {
+                err = std::string("Unknown connector ") + key + ".";
+                return false;
+            }
+            out = m->second;
+        }
+        return true;
+    };
+    a = CutConnectorAttributes(CutConnectorType::Plug, CutConnectorStyle::Prizm, CutConnectorShape::Circle);
+    if (!pick("type", types, a.type) || !pick("shape", shapes, a.shape) || !pick("style", styles, a.style))
+        return false;
+    diameter = 5.;
+    depth    = a.type == CutConnectorType::Dowel ? 10. : 5.;
+    clearance = 0.1, depth_clearance = 0.2;
+    arg_number(c, "diameter", diameter);
+    arg_number(c, "depth", depth);
+    arg_number(c, "clearance", clearance);
+    arg_number(c, "depth_clearance", depth_clearance);
+    if (diameter < 1. || diameter > 100. || depth < 1. || depth > 100.) {
+        err = "Connector diameter and depth must be 1 to 100 mm.";
+        return false;
+    }
+    if (clearance < 0. || clearance > 2. || depth_clearance < 0. || depth_clearance > 5.) {
+        err = "Connector clearance must be 0 to 2 mm and depth_clearance 0 to 5 mm.";
+        return false;
+    }
+    has_pos = arg_vec3(c, "position", pos);
+    return true;
+}
+
+json tool_cut_object(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    ModelObject* obj  = plater()->model().objects[obj_idx];
+    int          inst = 0;
+    if (obj->instances.empty())
+        return error("The object has no instances.");
+    if (arg_int(args, "instance", inst) && (inst < 0 || inst >= int(obj->instances.size())))
+        return error("instance must be 0 to " + std::to_string(obj->instances.size() - 1) + ".");
+    const BoundingBoxf3 bb = obj->instance_bounding_box(size_t(inst));
+
+    // The plane: a height, or a point and a normal (the normal points to the "upper" side).
+    Vec3d  point = bb.center(), normal = Vec3d::UnitZ();
+    double height = 0.;
+    const bool has_height = arg_number(args, "height", height);
+    const bool has_point  = arg_vec3(args, "point", point);
+    if (has_height == has_point)
+        return error("Give height (a horizontal cut, mm above the bed) or point [x, y, z] with an optional normal, not both.");
+    if (has_height)
+        point.z() = height;
+    else
+        arg_direction(args, "normal", normal);
+
+    std::string keep = "both";
+    arg_string(args, "keep", keep);
+    if (keep != "both" && keep != "upper" && keep != "lower")
+        return error("keep must be both, upper or lower.");
+    const bool keep_upper = keep != "lower", keep_lower = keep != "upper";
+    const bool flip_upper = arg_bool(args, "flip_upper", true);
+    const bool place_lower = arg_bool(args, "place_lower_on_cut", false);
+    const bool as_parts   = arg_bool(args, "as_parts", false);
+    if (as_parts && keep != "both")
+        return error("as_parts needs keep both.");
+
+    // The plane has to go through the part.
+    {
+        double lo = 1e18, hi = -1e18;
+        TriangleMesh hull = obj->raw_mesh().convex_hull_3d();
+        hull.transform(instance_matrix(obj, inst));
+        for (const Vec3f& v : hull.its.vertices) {
+            const double d = (v.cast<double>() - point).dot(normal);
+            lo = std::min(lo, d), hi = std::max(hi, d);
+        }
+        if (lo > -0.05 || hi < 0.05)
+            return error("The plane does not go through the object (it spans " + mm(lo) + " to " + mm(hi) + " mm from the plane).");
+    }
+    if ((obj->is_mm_painted() || obj->is_fuzzy_skin_painted() || obj->is_fdm_support_painted() || obj->is_seam_painted()) &&
+        !arg_bool(args, "allow_paint_loss", false))
+        return error("The object has painted colour, supports, seam or fuzzy skin, which may not survive the cut. Pass allow_paint_loss: true "
+                     "after the user agrees.");
+
+    // Connectors, on the cut plane.
+    struct Conn { CutConnectorAttributes a; double d, h, c, hc; Vec3d p; };
+    std::vector<Conn> conns;
+    json warnings = json::array();
+    if (const auto it = args.find("connectors"); it != args.end() && !it->is_null()) {
+        if (!it->is_array() || it->size() > 20)
+            return error("connectors must be a list of up to 20 connectors.");
+        if (keep != "both" || as_parts)
+            return error("Connectors need keep both and separate objects (as_parts false).");
+        const Vec3d u = normal.unitOrthogonal(), v = normal.cross(u);
+        for (size_t i = 0; i < it->size(); ++i) {
+            Conn c;
+            bool has_pos = false;
+            if (!parse_connector((*it)[i], c.a, c.d, c.h, c.c, c.hc, c.p, has_pos, err))
+                return error("Connector " + std::to_string(i) + ": " + err);
+            if (!has_pos)
+                c.p = point;
+            c.p -= (c.p - point).dot(normal) * normal; // onto the plane
+            const std::string who = "Connector " + std::to_string(i) + " at " + vec_json(c.p).dump();
+            double up = 0., down = 0.;
+            if (!solid_span_at(obj, c.p, normal, inst, up, down))
+                return error(who + " is not inside the cut face. Use find_surface to find solid, or leave position out for the plane's point.");
+            const double r = c.d / 2. + c.c;
+            for (int k = 0; k < 8; ++k) {
+                const Vec3d q = c.p + r * (std::cos(k * M_PI / 4.) * u + std::sin(k * M_PI / 4.) * v);
+                double qu = 0., qd = 0.;
+                if (!solid_span_at(obj, q, normal, inst, qu, qd)) {
+                    warnings.push_back(who + ": its edge (" + mm(c.d) + " mm plus clearance) reaches past the cut face; it would break out.");
+                    break;
+                }
+            }
+            const double need_up = c.a.type == CutConnectorType::Dowel ? c.h / 2. : c.h;
+            if (up < need_up + c.hc + 0.8)
+                warnings.push_back(who + ": the upper piece is only " + mm(up) + " mm thick there; the pocket needs " + mm(need_up + c.hc) +
+                                   " mm plus a wall.");
+            if (c.a.type == CutConnectorType::Dowel && down < c.h / 2. + c.hc + 0.8)
+                warnings.push_back(who + ": the lower piece is only " + mm(down) + " mm thick there; the dowel hole needs " +
+                                   mm(c.h / 2. + c.hc) + " mm plus a wall.");
+            conns.push_back(c);
+        }
+    }
+
+    const std::set<long long> before = object_ids();
+    const size_t pre_time = plater()->get_active_snapshot_time();
+    plater()->take_snapshot("Cut by Plane (MCP)");
+
+    const Transform3d rot = Transform3d(Eigen::Quaterniond::FromTwoVectors(Vec3d::UnitZ(), normal));
+    const Vec3d       off = obj->instances[inst]->get_offset();
+    int dowels = 0;
+    if (!conns.empty()) {
+        // As the Cut tool does: connector positions are plate directions relative to the instance's offset.
+        obj->cut_connectors.clear();
+        for (const Conn& c : conns) {
+            CutConnector cc(c.p - off, rot, float(c.d / 2.), float(c.h), float(c.c), float(c.hc), c.a);
+            if (c.a.type == CutConnectorType::Dowel) {
+                if (c.a.style == CutConnectorStyle::Prizm)
+                    cc.height *= 2.f;
+                ++dowels;
+            } else
+                cc.pos += normal * 0.5 * double(cc.height);
+            obj->cut_connectors.push_back(cc);
+        }
+        obj->apply_cut_connectors(_u8L("Connector"));
+    }
+    ModelObjectCutAttributes attributes = only_if(keep_upper, ModelObjectCutAttribute::KeepUpper) |
+                                          only_if(keep_lower, ModelObjectCutAttribute::KeepLower) |
+                                          only_if(as_parts, ModelObjectCutAttribute::CutToParts) |
+                                          only_if(flip_upper, ModelObjectCutAttribute::FlipUpper) |
+                                          only_if(flip_upper, ModelObjectCutAttribute::PlaceOnCutUpper) |
+                                          only_if(place_lower, ModelObjectCutAttribute::PlaceOnCutLower) |
+                                          only_if(dowels > 0, ModelObjectCutAttribute::CreateDowels) |
+                                          only_if(conns.empty() && obj->cut_id.id().invalid(), ModelObjectCutAttribute::InvalidateCutInfo);
+    // Cut information (which pieces belong together), as the Cut tool keeps it.
+    if (keep_upper && keep_lower && !attributes.has(ModelObjectCutAttribute::InvalidateCutInfo)) {
+        if (obj->cut_id.id().invalid())
+            obj->cut_id.init();
+        const size_t extra = 1 + size_t(dowels);
+        obj->cut_id.increase_check_sum(extra);
+    }
+    const CutObjectBase cut_id = obj->cut_id;
+
+    const ModelObjectPtrs* result = nullptr;
+    std::string failure;
+    Cut cut(obj, inst, Geometry::translation_transform(point - off) * rot, attributes);
+    cut.set_offset_for_two_part = true;
+    try {
+        result = &cut.perform_with_plane();
+    } catch (const std::exception& e) {
+        failure = e.what();
+    }
+    if (!result || result->empty()) {
+        plater()->undo_redo_to(pre_time);
+        return error("The cut failed" + (failure.empty() ? std::string(".") : ": " + failure) + " Nothing was changed.");
+    }
+    plater()->apply_cut_object_to_model(size_t(obj_idx), *result);
+    for (ModelObject* o : plater()->model().objects)
+        if (o->is_cut() && o->cut_id.has_same_id(cut_id) && !o->cut_id.is_equal(cut_id))
+            o->cut_id.copy(cut_id);
+
+    json res = {{"pieces", new_objects_json(before)},
+                {"plane", {{"point_mm", vec_json(point)}, {"normal", vec_json(normal)}}}};
+    json notes = json::array({"The original object is replaced by the pieces (new ids above). They may sit off the plate or touch: "
+                              "arrange, or find_fit for each. undo restores the object."});
+    if (!conns.empty())
+        notes.push_back("Plugs are printed on the lower piece and leave a pocket in the upper one; dowels are separate objects, with "
+                        "holes in both pieces. clearance widens the holes only.");
+    for (const json& p : res["pieces"])
+        if (p.contains("open_edges")) {
+            warnings.push_back("Some pieces have open edges; Bambu Studio usually closes them when slicing, or repair with right-click > "
+                               "Fix model.");
+            break;
+        }
+    res["notes"] = notes;
+    if (!warnings.empty())
+        res["warnings"] = warnings;
+    return res;
+}
+
+json tool_split_object(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    std::string into = "objects";
+    arg_string(args, "into", into);
+    if (into != "objects" && into != "parts")
+        return error("into must be objects or parts.");
+    ModelObject* obj  = plater()->model().objects[obj_idx];
+    ObjectList*  list = wxGetApp().obj_list();
+    if (!list || !list->GetModel())
+        return error("The object list is not available.");
+
+    if (into == "parts") {
+        int vol = 0;
+        if (!arg_int(args, "volume_index", vol) && obj->volumes.size() > 1)
+            return error("The object has several parts; give volume_index (from get_object_settings) for the one to split.");
+        if (vol < 0 || vol >= int(obj->volumes.size()))
+            return error("volume_index must be 0 to " + std::to_string(obj->volumes.size() - 1) + ".");
+        ModelVolume* v = obj->volumes[size_t(vol)];
+        if (!v->is_model_part() || !v->is_splittable())
+            return error("That part is one connected piece (or not a solid part); there is nothing to split.");
+        const size_t before = obj->volumes.size();
+        list->select_item([list, obj_idx, vol, obj]() {
+            return obj->volumes.size() == 1 ? list->GetModel()->GetItemById(obj_idx) : list->GetModel()->GetItemByVolumeId(obj_idx, vol);
+        });
+        list->split(true);
+        if (obj->volumes.size() <= before)
+            return error("Bambu Studio did not split the part.");
+        json parts = json::array();
+        for (size_t i = 0; i < obj->volumes.size(); ++i)
+            parts.push_back(part_json(obj, i));
+        return {{"object", object_json(obj_idx)}, {"parts", parts},
+                {"notes", json::array({"Part indexes have changed. undo reverts."})}};
+    }
+
+    bool splittable = false;
+    for (const ModelVolume* v : obj->volumes)
+        splittable |= v->is_model_part() && v->is_splittable();
+    if (!splittable && obj->volumes.size() < 2)
+        return error("The object is one connected piece; there is nothing to split.");
+    const std::set<long long> before = object_ids();
+    list->select_item([list, obj_idx]() { return list->GetModel()->GetItemById(obj_idx); });
+    plater()->split_object(obj, true);
+    json pieces = new_objects_json(before);
+    if (pieces.empty())
+        return error("Bambu Studio could not split the object (it is one connected piece).");
+    return {{"pieces", pieces},
+            {"notes", json::array({"The object is replaced by these objects, in place. Modifiers and negative parts are dropped, as in "
+                                   "Bambu Studio's own split. undo reverts."})}};
+}
+
+// ---------------------------------------------------------------------------------------------
 // Definitions
 // ---------------------------------------------------------------------------------------------
 
@@ -2583,6 +2930,8 @@ const std::vector<ToolEntry>& entries()
         {"auto_orient", &tool_auto_orient},
         {"scale_object", &tool_scale_object},
         {"find_fit", &tool_find_fit},
+        {"cut_object", &tool_cut_object},
+        {"split_object", &tool_split_object},
     };
     return e;
 }
@@ -2749,6 +3098,25 @@ void append_tool_definitions(json& tools)
         schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
                 {"plate_index", k_plate}, {"instance", {{"type", "integer"}, {"minimum", 0}}},
                 {"margin_mm", {{"type", "number"}, {"minimum", 0}, {"maximum", 50}}}, {"apply", {{"type", "boolean"}}}}));
+    add("cut_object", "Cuts an object with a plane, like the Cut tool: at height (mm above the bed, horizontal), or through point "
+                      "[x, y, z] with normal (default up; the upper piece is on the side the normal points to). keep both (default), "
+                      "upper or lower. flip_upper (default true) lays the upper piece on its cut face; place_lower_on_cut lays the "
+                      "lower one on its cut face (for slanted cuts). as_parts keeps both halves as parts of one object. connectors "
+                      "(needs keep both) joins the pieces: [{type plug|dowel|snap, shape circle|square|hexagon|triangle, style "
+                      "prism|frustum, position [x, y, z] on the cut face (default: point), diameter (default 5), depth (plug height or "
+                      "dowel length; default 5 / 10), clearance (mm added to the hole radius, default 0.1), depth_clearance (default "
+                      "0.2)}]. Warns when a connector is near the edge or too deep for the piece. Replaces the object with the pieces; undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"height", {{"type", "number"}}}, {"point", k_vec3}, {"normal", k_dir},
+                {"keep", {{"type", "string"}, {"enum", {"both", "upper", "lower"}}}},
+                {"flip_upper", {{"type", "boolean"}}}, {"place_lower_on_cut", {{"type", "boolean"}}}, {"as_parts", {{"type", "boolean"}}},
+                {"connectors", {{"type", "array"}, {"items", {{"type", "object"}}}, {"maxItems", 20}}},
+                {"instance", {{"type", "integer"}, {"minimum", 0}, {"description", "Instance the plane is placed on (default 0)."}}},
+                {"allow_paint_loss", {{"type", "boolean"}}}}));
+    add("split_object", "Splits an object into its separate (unconnected) pieces, like Split to objects, or into parts of the same "
+                        "object (into: parts; volume_index picks the part when there are several). Undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"into", {{"type", "string"}, {"enum", {"objects", "parts"}}}}, {"volume_index", {{"type", "integer"}, {"minimum", 0}}}}));
 }
 
 ToolFn find_tool(const std::string& name)
