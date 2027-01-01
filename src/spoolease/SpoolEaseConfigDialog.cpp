@@ -1,3 +1,4 @@
+#include "SpoolEaseFilamentLink.hpp"
 #include "SpoolEaseConfigDialog.hpp"
 
 #include "SpoolEaseConfig.hpp"
@@ -857,6 +858,8 @@ wxMenu* create_config_menu(wxWindow& parent)
     menu->Bind(wxEVT_MENU, [&parent](wxCommandEvent&) { backup_to_local_disk(parent); }, backup_item->GetId());
     wxMenuItem* sync_item = menu->Append(wxID_ANY, _L("Sync Custom Filaments"), _L("Submit custom filament settings to SpoolEase"));
     menu->Bind(wxEVT_MENU, [&parent](wxCommandEvent&) { sync_custom_filaments(parent); }, sync_item->GetId());
+    wxMenuItem* link_item = menu->Append(wxID_ANY, _L("Link Filament Manager Spools..."), _L("Link loaded SpoolEase spools to Bambu Filament Manager spools"));
+    menu->Bind(wxEVT_MENU, [&parent](wxCommandEvent&) { show_fila_link_dialog(parent); }, link_item->GetId());
     menu->AppendSeparator();
     wxMenuItem* dismiss_item = menu->Append(wxID_ANY, _L("Dismiss Error Status"), _L("Dismiss background SpoolEase error status"));
     menu->Bind(wxEVT_MENU, [](wxCommandEvent&) { dismiss_error_status(); }, dismiss_item->GetId());

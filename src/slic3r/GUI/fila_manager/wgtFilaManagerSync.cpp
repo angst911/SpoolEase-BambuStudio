@@ -1,3 +1,4 @@
+#include "spoolease/SpoolEaseFilamentLink.hpp"
 #include "wgtFilaManagerSync.h"
 #include "wgtFilaManagerStore.h"
 #include "wgtFilaManagerCloudSync.h"
@@ -50,6 +51,7 @@ bool wgtFilaManagerSync::on_device_update(MachineObject* obj)
     if (!obj->is_info_ready(false)) return false;
     calibrate_pending_badges(obj);
     check_and_register_new_rfid_spools(obj);
+    SpoolEase::learn_fila_links(obj);
     return sync_all_trays(obj);
 }
 
@@ -438,6 +440,11 @@ const FilamentSpool* wgtFilaManagerSync::match_tray(const DevAmsTray& tray,
                                                     const std::string& ams_id,
                                                     const std::string& slot_id)
 {
+    // SpoolEase knows what is in the slot, RFID or not; use its link when there is one.
+    if (!dev_id.empty() && !ams_id.empty() && !slot_id.empty()) {
+        if (auto* linked = SpoolEase::linked_fila_spool(*m_store, dev_id, ams_id, slot_id))
+            return linked;
+    }
     if (!dev_id.empty() && !ams_id.empty() && !slot_id.empty()) {
         if (auto* pinned = m_store->find_by_slot(dev_id, ams_id, slot_id)) {
             if (slot_pin_still_valid(*pinned, tray))
