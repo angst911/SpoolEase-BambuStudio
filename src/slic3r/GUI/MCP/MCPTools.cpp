@@ -16,6 +16,7 @@
 #include <boost/nowide/fstream.hpp>
 
 #include <miniz.h>
+#include <wx/fontenum.h>
 #include <wx/utils.h>
 
 #include "slic3r/GUI/3DScene.hpp"
@@ -31,7 +32,9 @@
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/Selection.hpp"
 #include "slic3r/GUI/Tab.hpp"
+#include "slic3r/Utils/WxFontUtils.hpp"
 #include "libslic3r/CutUtils.hpp"
+#include "libslic3r/Emboss.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
@@ -2876,6 +2879,177 @@ json tool_split_object(const json& args)
 }
 
 // ---------------------------------------------------------------------------------------------
+// Tools: text
+// ---------------------------------------------------------------------------------------------
+
+json tool_list_fonts(const json& args)
+{
+    std::string query;
+    arg_string(args, "query", query);
+    const std::string q = boost::algorithm::to_lower_copy(query);
+    wxArrayString names = wxFontEnumerator::GetFacenames(wxFONTENCODING_SYSTEM, false);
+    names.Sort();
+    json out = json::array();
+    int  matched = 0;
+    for (const wxString& n : names) {
+        const std::string s = into_u8(n);
+        if (s.empty() || s[0] == '@' || (!q.empty() && boost::algorithm::to_lower_copy(s).find(q) == std::string::npos))
+            continue;
+        if (++matched <= 200)
+            out.push_back(s);
+    }
+    json res = {{"fonts", out}, {"matched", matched}};
+    if (matched > 200)
+        res["note"] = "Only the first 200 are listed; narrow it down with query.";
+    return res;
+}
+
+// Flat extruded text, centred on x/y, from z0 to z0 + thickness, reading along +x with +y up (seen from +z).
+bool text_mesh(const std::string& text, const std::string& face, bool bold, bool italic, double size, double z0, double thickness,
+               TriangleMesh& out, std::string& err)
+{
+    wxFontInfo info(12);
+    info.FaceName(wxString::FromUTF8(face.c_str())).Bold(bold).Italic(italic);
+    wxFont font(info);
+    if (!font.IsOk()) {
+        err = "Bambu Studio could not load the font '" + face + "'.";
+        return false;
+    }
+    std::unique_ptr<Emboss::FontFile> ff = WxFontUtils::create_font_file(font);
+    if (!ff) {
+        err = "Bambu Studio could not read the font file for '" + face + "'. Try another font (list_fonts).";
+        return false;
+    }
+    Emboss::FontFileWithCache fwc(std::move(ff));
+    const FontProp            prop{float(size)};
+    const double              scale = Emboss::get_text_shape_scale(prop, *fwc.font_file);
+    EmbossShape               es;
+    ExPolygons                shapes = Emboss::text2shapes(es, fwc, text.c_str(), prop, scale).expolygons;
+    if (shapes.empty()) {
+        err = "The font has no shapes for this text.";
+        return false;
+    }
+    Emboss::ProjectTransform proj(std::make_unique<Emboss::ProjectZ>(thickness / scale), Transform3d(Eigen::Scaling(scale)));
+    out = TriangleMesh(Emboss::polygons2model(shapes, proj));
+    if (out.empty()) {
+        err = "No mesh could be made from the text.";
+        return false;
+    }
+    const BoundingBoxf3 bb = out.bounding_box();
+    out.translate(float(-bb.center().x()), float(-bb.center().y()), float(z0 - bb.min.z()));
+    return true;
+}
+
+json tool_add_text(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string err;
+    const int   obj_idx = resolve_object(args, err);
+    if (obj_idx < 0)
+        return error(err);
+    std::string text;
+    if (!arg_string(args, "text", text) || text.empty())
+        return error("text is required.");
+    if (text.size() > 200)
+        return error("text is limited to 200 characters.");
+    Vec3d position;
+    if (!arg_vec3(args, "position", position))
+        return error("position [x, y, z] on the surface is required (find_surface gives one, with its normal).");
+    Vec3d n = Vec3d::UnitZ();
+    arg_direction(args, "normal", n);
+    std::string mode = "emboss";
+    arg_string(args, "mode", mode);
+    if (mode != "emboss" && mode != "engrave")
+        return error("mode must be emboss (raised) or engrave (cut in).");
+    double size = 10., depth = mode == "emboss" ? 1. : 0.6, rotation = 0.;
+    arg_number(args, "size", size);
+    arg_number(args, "depth", depth);
+    arg_number(args, "rotation", rotation);
+    if (size < 2. || size > 200. || depth < 0.2 || depth > 20.)
+        return error("size must be 2 to 200 mm and depth 0.2 to 20 mm.");
+    std::string face = "Arial";
+    arg_string(args, "font", face);
+    if (!wxFontEnumerator::IsValidFacename(wxString::FromUTF8(face.c_str())))
+        return error("The font '" + face + "' is not installed. See list_fonts.");
+    const bool bold = arg_bool(args, "bold", false), italic = arg_bool(args, "italic", false);
+    int slot = 0;
+    const bool has_slot = arg_int(args, "filament_slot", slot);
+    if (has_slot && (mode != "emboss" || slot < 1 || slot > int(wxGetApp().preset_bundle->filament_presets.size())))
+        return error("filament_slot applies to emboss and must be 1 to " + std::to_string(wxGetApp().preset_bundle->filament_presets.size()) + ".");
+
+    ModelObject* obj  = plater()->model().objects[obj_idx];
+    const int    inst = instance_at(obj, position);
+
+    // Text frame: z out of the surface, y as "up" for reading, x along the text.
+    Vec3d up = std::abs(n.dot(Vec3d::UnitY())) > 0.9 ? Vec3d::UnitZ() : Vec3d::UnitY();
+    arg_direction(args, "up", up);
+    Vec3d x = up.cross(n);
+    if (x.norm() < 1e-6)
+        return error("up must not be parallel to the normal.");
+    x.normalize();
+    const Vec3d y = n.cross(x);
+    Matrix3d    R;
+    R.col(0) = x, R.col(1) = y, R.col(2) = n;
+    R = R * Eigen::AngleAxisd(rotation * DEG, Vec3d::UnitZ()).toRotationMatrix();
+
+    // Raised text sinks 0.2 mm into the surface to fuse; engraved text starts 0.3 mm above it to cut cleanly.
+    const double sink = 0.2, lift = 0.3;
+    TriangleMesh mesh;
+    if (!(mode == "emboss" ? text_mesh(text, face, bold, italic, size, -sink, depth + sink, mesh, err)
+                           : text_mesh(text, face, bold, italic, size, -depth, depth + lift, mesh, err)))
+        return error(err);
+    const Vec3d extent = mesh.bounding_box().size();
+
+    // Is the surface flat under the text? Check its corners and centre against the surface at position.
+    json warnings = json::array();
+    {
+        int off = 0;
+        for (int k = 0; k < 5; ++k) {
+            const Vec2d c = k == 4 ? Vec2d::Zero() : Vec2d((k & 1 ? 0.5 : -0.5) * extent.x(), (k & 2 ? 0.5 : -0.5) * extent.y());
+            const Vec3d p = position + R * Vec3d(c.x(), c.y(), 0.);
+            bool on = false;
+            for (const RayHit& h : cast_line(obj, p, -n, inst))
+                if (h.enters && std::abs(h.t) < 0.3) {
+                    on = true;
+                    break;
+                }
+            off += on ? 0 : 1;
+        }
+        if (off > 0)
+            warnings.push_back("The surface is not flat under all of the text (" + std::to_string(off) +
+                               " of 5 check points are off it): the text may hang over an edge or float over a curve. Make it smaller, "
+                               "move it, or check in render_plate.");
+    }
+    if (mode == "engrave") {
+        double up_t = 0., down_t = 0.;
+        if (solid_span_at(obj, position - n * 0.01, n, inst, up_t, down_t) && down_t < depth + 0.8)
+            warnings.push_back("The part is only " + mm(down_t) + " mm thick here; engraving " + mm(depth) + " mm leaves less than 0.8 mm.");
+    }
+
+    plater()->take_snapshot("Add text (MCP)");
+    Transform3d world = Transform3d::Identity();
+    world.linear()      = R;
+    world.translation() = position;
+    ModelVolume* v = add_world_volume(obj, std::move(mesh), mode == "emboss" ? ModelVolumeType::MODEL_PART : ModelVolumeType::NEGATIVE_VOLUME, world,
+                                      "Text: " + text, inst);
+    if (has_slot)
+        v->config.set_key_value("extruder", new ConfigOptionInt(slot));
+    const std::vector<int> idx = refresh_parts(obj_idx, {v});
+    json res = {{"object", object_json(obj_idx)}, {"part", part_json(obj, size_t(idx.front()), inst)},
+                {"text_size_mm", json::array({round2(extent.x()), round2(extent.y())})}};
+    json notes = json::array({std::string("The text is a plain ") + (mode == "emboss" ? "part" : "negative part") +
+                              ": edit_part moves, turns or resizes it and delete_part removes it; to change the words, delete it and add "
+                              "new text. Bambu Studio's Text tool does not edit it. undo reverts."});
+    if (mode == "engrave")
+        notes.push_back("Negative parts are cut when slicing; render_plate shows the solid part only.");
+    res["notes"] = notes;
+    if (!warnings.empty())
+        res["warnings"] = warnings;
+    return res;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Definitions
 // ---------------------------------------------------------------------------------------------
 
@@ -2934,6 +3108,8 @@ const std::vector<ToolEntry>& entries()
         {"find_fit", &tool_find_fit},
         {"cut_object", &tool_cut_object},
         {"split_object", &tool_split_object},
+        {"add_text", &tool_add_text},
+        {"list_fonts", &tool_list_fonts},
     };
     return e;
 }
@@ -3120,6 +3296,21 @@ void append_tool_definitions(json& tools)
                         "object (into: parts; volume_index picks the part when there are several). Undoable.",
         schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
                 {"into", {{"type", "string"}, {"enum", {"objects", "parts"}}}}, {"volume_index", {{"type", "integer"}, {"minimum", 0}}}}));
+    add("add_text", "Adds text to a flat face of an object: mode emboss (raised part, default 1 mm, optionally in another filament_slot) "
+                    "or engrave (cut in, default 0.6 mm). position is a point on the face and normal its outward direction (both "
+                    "from find_surface; normal defaults to up). size is the letter height in mm (default 10). The text reads along "
+                    "the face with up (default +y, or +z on side faces) as its top; rotation turns it about the normal (degrees). "
+                    "font is an installed font (list_fonts; default Arial), with bold and italic. Warns when the face is not flat "
+                    "under the whole text or an engraving leaves a thin wall. Undoable.",
+        schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
+                {"text", {{"type", "string"}}}, {"position", k_vec3}, {"normal", k_dir}, {"up", k_dir},
+                {"mode", {{"type", "string"}, {"enum", {"emboss", "engrave"}}}},
+                {"size", {{"type", "number"}}}, {"depth", {{"type", "number"}}}, {"rotation", {{"type", "number"}}},
+                {"font", {{"type", "string"}}}, {"bold", {{"type", "boolean"}}}, {"italic", {{"type", "boolean"}}},
+                {"filament_slot", {{"type", "integer"}, {"minimum", 1}}}},
+               {"text", "position"}));
+    add("list_fonts", "Lists the fonts installed on this computer, for add_text. query filters by name.",
+        schema({{"query", {{"type", "string"}}}}));
 }
 
 ToolFn find_tool(const std::string& name)
