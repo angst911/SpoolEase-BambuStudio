@@ -1286,14 +1286,20 @@ void start_inventory_sync()
     inventory_sync().start();
 }
 
-void sync_inventory_now(wxWindow&)
+void sync_inventory_now(wxWindow& parent)
 {
+    auto* agent = GUI::wxGetApp().getAgent();
+    if (!GUI::wxGetApp().fila_manager_store() || !GUI::wxGetApp().fila_manager_cloud_disp() || !agent || !agent->is_user_login()) {
+        wxMessageBox("The Filament Manager is not available (it may be turned off, or you are not signed in to Bambu).", "SpoolEase",
+                     wxOK | wxICON_INFORMATION, &parent);
+        return;
+    }
     auto& sync    = inventory_sync();
     sync.m_manual = true;
     sync.m_step   = 0;
     sync.fetch(true);
     sync.start();
-    wxMessageBox("Reading SpoolEase and the Filament Manager. The list opens in a minute or so.", "SpoolEase", wxOK | wxICON_INFORMATION);
+    wxMessageBox("Reading SpoolEase and the Filament Manager. The list opens in a minute or so.", "SpoolEase", wxOK | wxICON_INFORMATION, &parent);
 }
 
 }} // namespace Slic3r::SpoolEase
