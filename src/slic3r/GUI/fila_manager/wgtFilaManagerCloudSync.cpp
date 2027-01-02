@@ -44,7 +44,7 @@ nlohmann::json extract_cloud_list(const nlohmann::json& data)
 void list_all_spools(wgtFilaManagerCloudClient* client, std::shared_ptr<nlohmann::json> acc,
                      wgtFilaManagerCloudClient::SuccessFn on_ok, wgtFilaManagerCloudClient::ErrorFn on_err)
 {
-    constexpr int page = 100;
+    static constexpr int page = 100; // static: MSVC will not use a local constexpr in a lambda without capture
     const int     offset = static_cast<int>(acc->size());
     client->list_spools({{"offset", std::to_string(offset)}, {"limit", std::to_string(page)}},
         [client, acc, on_ok, on_err, offset](const nlohmann::json& data) {
