@@ -860,6 +860,12 @@ wxMenu* create_config_menu(wxWindow& parent)
     menu->Bind(wxEVT_MENU, [&parent](wxCommandEvent&) { sync_custom_filaments(parent); }, sync_item->GetId());
     wxMenuItem* link_item = menu->Append(wxID_ANY, _L("Link Filament Manager Spools..."), _L("Link loaded SpoolEase spools to Bambu Filament Manager spools"));
     menu->Bind(wxEVT_MENU, [&parent](wxCommandEvent&) { show_fila_link_dialog(parent); }, link_item->GetId());
+    wxMenuItem* inv_now = menu->Append(wxID_ANY, _L("Sync Spools to Filament Manager..."), _L("Add SpoolEase spools to the Bambu Filament Manager, and decide possible matches"));
+    menu->Bind(wxEVT_MENU, [&parent](wxCommandEvent&) { sync_inventory_now(parent); }, inv_now->GetId());
+    wxMenuItem* inv_item = menu->AppendCheckItem(wxID_ANY, _L("Add New SpoolEase Spools to Filament Manager"),
+                                                 _L("Keep the Bambu Filament Manager in step with the SpoolEase inventory (adds only)"));
+    menu->Bind(wxEVT_MENU, [](wxCommandEvent& e) { set_inventory_sync_enabled(e.IsChecked()); }, inv_item->GetId());
+    parent.Bind(wxEVT_UPDATE_UI, [](wxUpdateUIEvent& event) { event.Check(inventory_sync_enabled()); }, inv_item->GetId());
     wxMenuItem* add_item = menu->AppendCheckItem(wxID_ANY, _L("Add Bambu Spools to Filament Manager (LAN mode)"),
                                                  _L("Add Bambu RFID spools the AMS reads to the Bambu Filament Manager while the printer is in LAN mode"));
     menu->Bind(wxEVT_MENU, [](wxCommandEvent& e) { set_auto_add_enabled(e.IsChecked()); }, add_item->GetId());
@@ -879,6 +885,7 @@ void install_config_menu(wxWindow& parent, wxMenuBar* menubar, AddTopbarSubmenuF
     start_custom_filament_auto_sync();
     start_slicer_websocket();
     start_automatic_backup_scheduler();
+    start_inventory_sync();
 
     wxMenu* menu = create_config_menu(parent);
     const wxString title = _L("SpoolEase");

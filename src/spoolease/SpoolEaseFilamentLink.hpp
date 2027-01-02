@@ -39,6 +39,17 @@ void auto_add_lan_rfid_spools(MachineObject* obj);
 bool auto_add_enabled();
 void set_auto_add_enabled(bool on);
 
+// SpoolEase is the source for the Filament Manager: every SpoolEase spool that is not empty gets one
+// Filament Manager entry carrying its "SpoolEase #id" note (with the RFID when it is a loaded Bambu
+// spool). The first time, a summary is shown and nothing is written until OK; after that new spools
+// are added automatically, a few per minute, each after a fresh Filament Manager pull. Look-alike
+// entries without a note are only linked or duplicated from the dialog. Entries are never deleted,
+// archived or changed, and an id whose entry the user deleted is not added back (remembered).
+bool inventory_sync_enabled();
+void set_inventory_sync_enabled(bool on);
+void start_inventory_sync();
+void sync_inventory_now(wxWindow& parent);
+
 // SpoolEase menu: lists loaded SpoolEase spools that have no Filament Manager link, with the
 // look-alike Filament Manager spools for each, and writes the marks the user confirms.
 void show_fila_link_dialog(wxWindow& parent);

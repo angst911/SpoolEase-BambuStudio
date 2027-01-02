@@ -1,5 +1,6 @@
 #include "SpoolEaseFilamentLink.hpp"
 
+#include "SpoolEaseBackup.hpp"
 #include "SpoolEaseConfig.hpp"
 #include "SpoolEaseInventory.hpp"
 #include "SpoolEaseLog.hpp"
@@ -18,6 +19,8 @@
 #include <nlohmann/json.hpp>
 
 #include <wx/button.h>
+#include <wx/checkbox.h>
+#include <wx/timer.h>
 #include <wx/choice.h>
 #include <wx/dialog.h>
 #include <wx/msgdlg.h>
@@ -29,7 +32,11 @@
 #include <cctype>
 #include <chrono>
 #include <map>
+#include <mutex>
+#include <optional>
+#include <sstream>
 #include <set>
+#include <thread>
 #include <vector>
 
 namespace Slic3r { namespace SpoolEase {
@@ -83,7 +90,15 @@ std::string plain_brand(const std::string& brand)
 
 std::string plain_colour(const std::string& colour)
 {
-    std::string c = plain_name(colour);
+    std::string text = colour;
+    if (const size_t open = text.rfind('('); open != std::string::npos && text.find(')', open) != std::string::npos) {
+        bool code = true; // Bambu colour codes: "Cocoa Brown (10802)"
+        for (size_t i = open + 1; i < text.find(')', open); ++i)
+            code = code && std::isdigit(static_cast<unsigned char>(text[i]));
+        if (code)
+            text.erase(open);
+    }
+    std::string c = plain_name(text);
     for (size_t pos = c.find("grey"); pos != std::string::npos; pos = c.find("grey", pos))
         c.replace(pos, 4, "gray");
     return c;
@@ -445,6 +460,11 @@ void show_fila_link_dialog(wxWindow& parent)
             char buf[48];
             std::snprintf(buf, sizeof(buf), "  (%.0f g left)", sp->net_weight);
             text += buf;
+            if (r.slot.inv.weight_net && sp->net_weight > 0 && std::abs(*r.slot.inv.weight_net - sp->net_weight) > 150) {
+                char w[64];
+                std::snprintf(w, sizeof(w), "  [SpoolEase says %.0f g]", *r.slot.inv.weight_net);
+                text += w;
+            }
             if (tag_differs(r.tray_tag, *sp))
                 text += "  [RFID tag differs from the spool in the tray]";
             if (!sp->note.empty())
@@ -593,6 +613,9 @@ void auto_add_lan_rfid_spools(MachineObject* obj)
             continue;
         }
 
+        if (inv && !inv->spool_id.empty() && inventory_sync_enabled())
+            continue; // the SpoolEase inventory sync adds this spool, with its RFID
+
         // SpoolEase's spool here already has a Filament Manager entry (linked by note, perhaps created
         // without an RFID by the OrcaSlicer plugin): never add a second one.
         if (inv && !inv->spool_id.empty()) {
@@ -658,6 +681,591 @@ void auto_add_lan_rfid_spools(MachineObject* obj)
                             << (sp.note.empty() ? "" : ", linked to " + sp.note) << ", try " << st.tries << ")";
         disp->enqueue_push_create(sp);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// SpoolEase inventory -> Filament Manager. SpoolEase is the source: each spool it holds that is not
+// empty gets one Filament Manager entry, identified by the "SpoolEase #id" note. Nothing is ever
+// deleted, archived or changed here; look-alike entries without a note are never written
+// automatically, only in the sync dialog.
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+struct StoreSpool
+{
+    std::string id, tag, type, subtype, color_name, color, brand, filament_id;
+    int         total{1000};
+    int         count{1};
+    std::optional<int> gross, core;
+
+    bool weighed() const { return gross && core; }
+    int  net() const { return weighed() ? std::clamp(*gross - *core, 0, total) : total; }
+    bool empty() const { return weighed() && *gross - *core <= 5; }
+};
+
+std::vector<std::string> csv_row(const std::string& line)
+{
+    std::vector<std::string> out(1);
+    bool quoted = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (quoted) {
+            if (c == '"' && i + 1 < line.size() && line[i + 1] == '"')
+                out.back().push_back('"'), ++i;
+            else if (c == '"')
+                quoted = false;
+            else
+                out.back().push_back(c);
+        } else if (c == '"')
+            quoted = true;
+        else if (c == ',')
+            out.emplace_back();
+        else if (c != '\r')
+            out.back().push_back(c);
+    }
+    return out;
+}
+
+std::optional<int> to_int(const std::string& s)
+{
+    try {
+        size_t used = 0;
+        const double v = std::stod(s, &used);
+        return used ? std::optional<int>(int(std::lround(v))) : std::nullopt;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::string trim(std::string s)
+{
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+        s.pop_back();
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])))
+        ++b;
+    return s.substr(b);
+}
+
+// SPOOLS.DB from the console's store backup. Any doubt about the format fails the whole read:
+// a partial inventory must never be taken for the whole one.
+bool parse_inventory(const std::string& raw, std::vector<StoreSpool>& out, std::string& error)
+{
+    std::map<std::string, std::string> files;
+    size_t pos = raw.find('\n');
+    if (pos == std::string::npos) {
+        error = "empty backup";
+        return false;
+    }
+    ++pos;
+    while (pos < raw.size()) {
+        size_t end = raw.find('\n', pos);
+        if (end == std::string::npos)
+            end = raw.size();
+        const std::string line = trim(raw.substr(pos, end - pos));
+        pos = end + 1;
+        if (line.empty())
+            continue;
+        try {
+            const auto head = nlohmann::json::parse(line);
+            const std::string path = head.at("path").get<std::string>();
+            const size_t len = head.at("length").get<size_t>();
+            if (pos + len > raw.size()) {
+                error = "the backup was cut short";
+                return false;
+            }
+            files[path] = raw.substr(pos, len);
+            pos += len;
+        } catch (...) {
+            error = "the backup format is not the expected one";
+            return false;
+        }
+    }
+    if (!files.count("/store/SPOOLS.DB") || !files.count("/store/SPOOLS.DBM")) {
+        error = "the backup has no spool table";
+        return false;
+    }
+    try {
+        const auto meta = nlohmann::json::parse(files["/store/SPOOLS.DBM"]);
+        const std::string version = meta.at("version").is_string() ? meta["version"].get<std::string>() : meta["version"].dump();
+        if (version.substr(0, version.find('.')) != "1") {
+            error = "spool table version " + version + " is not supported";
+            return false;
+        }
+    } catch (...) {
+        error = "the spool table has no version";
+        return false;
+    }
+    std::istringstream in(files["/store/SPOOLS.DB"]);
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto row = csv_row(line);
+        if (row.empty() || row[0].empty() || !std::all_of(row[0].begin(), row[0].end(), [](unsigned char c) { return std::isdigit(c); }))
+            continue; // blank, or a deleted record
+        if (row.size() < 25) {
+            error = "spool " + row[0] + " has " + std::to_string(row.size()) + " fields, expected 25";
+            return false;
+        }
+        StoreSpool sp;
+        sp.id          = row[0];
+        sp.tag         = trim(row[1]);
+        sp.type        = trim(row[2]);
+        sp.subtype     = trim(row[3]);
+        sp.color_name  = trim(row[4]);
+        sp.color       = trim(row[5].substr(0, row[5].find(';')));
+        sp.brand       = trim(row[7]);
+        sp.total       = to_int(row[8]).value_or(1000);
+        if (sp.total <= 0)
+            sp.total = 1000;
+        sp.core        = to_int(row[9]);
+        const auto fresh = to_int(row[10]);
+        if (!sp.core && fresh)
+            sp.core = *fresh - sp.total;
+        sp.gross       = to_int(row[11]);
+        sp.filament_id = trim(row[12]);
+        sp.count       = std::max(1, to_int(row[23]).value_or(1));
+        out.push_back(sp);
+    }
+    return true;
+}
+
+std::string hex_colour(std::string c)
+{
+    c = trim(c);
+    if (!c.empty() && c[0] == '#')
+        c.erase(0, 1);
+    if ((c.size() != 6 && c.size() != 8) || !std::all_of(c.begin(), c.end(), [](unsigned char x) { return std::isxdigit(x); }))
+        return {};
+    std::string out = "#" + c.substr(0, 6);
+    for (auto& x : out)
+        x = char(std::toupper(static_cast<unsigned char>(x)));
+    return out;
+}
+
+SlotInventory as_inventory(const StoreSpool& s)
+{
+    SlotInventory inv;
+    inv.spool_id         = s.id;
+    inv.brand            = s.brand;
+    inv.material_type    = s.type;
+    inv.material_subtype = s.subtype;
+    inv.color_name       = s.color_name;
+    inv.weight_net       = float(s.net());
+    return inv;
+}
+
+int count_marked(const GUI::wgtFilaManagerStore& store, const std::string& spool_id)
+{
+    int n = 0;
+    for (const auto& id : store.all_spool_ids())
+        if (const auto* sp = store.get_spool(id); sp && marked_id(sp->note) == spool_id)
+            ++n;
+    return n;
+}
+
+// The RFID (spool uuid) of a Bambu spool SpoolEase says is loaded in the selected printer.
+std::string loaded_tag(const std::string& spool_id)
+{
+    DeviceManager* dev = GUI::wxGetApp().getDeviceManager();
+    MachineObject* obj = dev ? dev->get_selected_machine() : nullptr;
+    if (!obj)
+        return {};
+    for (const auto& s : loaded_slots(obj))
+        if (s.inv.spool_id == spool_id)
+            return s.tray_tag;
+    return {};
+}
+
+GUI::FilamentSpool entry_for(const StoreSpool& s)
+{
+    GUI::FilamentSpool sp;
+    sp.filament_id   = s.filament_id;
+    sp.material_type = s.type.empty() ? "PLA" : s.type;
+    sp.brand         = s.brand.empty() ? "Generic" : s.brand;
+    if (auto* bundle = GUI::wxGetApp().preset_bundle; bundle && !s.filament_id.empty())
+        if (auto info = bundle->get_filament_by_filament_id(s.filament_id)) {
+            if (!info->vendor.empty())
+                sp.brand = info->vendor;
+            if (!info->filament_name.empty())
+                sp.series = info->filament_name;
+        }
+    if (sp.series.empty()) {
+        std::string name = s.brand;
+        for (const auto& part : {s.type, s.subtype})
+            if (!part.empty())
+                name += (name.empty() ? "" : " ") + part;
+        sp.series = name;
+    }
+    sp.color_code     = hex_colour(s.color);
+    if (sp.color_code.empty())
+        sp.color_code = "#808080";
+    sp.color_name     = s.color_name;
+    sp.initial_weight = s.total;
+    sp.net_weight     = s.net();
+    sp.remain_percent = int(s.net() * 100.0 / s.total + 0.5);
+    sp.entry_method   = "manual";
+    sp.note           = mark_for(s.id);
+    sp.tag_uid        = loaded_tag(s.id);
+    return sp;
+}
+
+struct InvPlan
+{
+    std::vector<const StoreSpool*>                                        add;     // nothing like it in the Filament Manager
+    std::vector<std::pair<const StoreSpool*, std::vector<std::string>>>   check;   // unmarked look-alikes exist
+    std::vector<std::string>                                              twice;   // SpoolEase ids on two entries
+    int linked{0}, empty{0}, deleted{0}, pending{0};
+};
+
+std::mutex                                s_inv_mutex;
+std::vector<StoreSpool>                   s_inv;
+std::string                               s_inv_error;
+std::chrono::steady_clock::time_point     s_inv_time{};
+bool                                      s_inv_loaded{false}, s_inv_fetching{false};
+std::map<std::string, std::chrono::steady_clock::time_point> s_inv_pending; // id -> create sent
+std::map<std::string, int>                s_inv_tries;
+bool                                      s_inv_asked{false};   // first-run summary shown this session
+
+std::set<std::string> split_ids(const std::string& csv)
+{
+    std::set<std::string> out;
+    std::string cur;
+    for (char c : csv + ",") {
+        if (c == ',') {
+            if (!cur.empty())
+                out.insert(cur);
+            cur.clear();
+        } else if (std::isdigit(static_cast<unsigned char>(c)))
+            cur.push_back(c);
+    }
+    return out;
+}
+
+std::string join_ids(const std::set<std::string>& ids)
+{
+    std::string out;
+    for (const auto& id : ids)
+        out += (out.empty() ? "" : ",") + id;
+    return out;
+}
+
+// SpoolEase ids that have had a Filament Manager entry: an id here without an entry now was
+// deleted by the user, and is not added back. Kept in the app config, so it survives restarts.
+std::set<std::string> known_ids()
+{
+    auto* cfg = GUI::wxGetApp().app_config;
+    return cfg ? split_ids(cfg->get("spoolease_fm_known_ids")) : std::set<std::string>{};
+}
+
+void save_known_ids(const std::set<std::string>& ids)
+{
+    if (auto* cfg = GUI::wxGetApp().app_config)
+        cfg->set("spoolease_fm_known_ids", join_ids(ids));
+}
+
+InvPlan make_inv_plan(const std::vector<StoreSpool>& inv, const GUI::wgtFilaManagerStore& store)
+{
+    InvPlan plan;
+    std::set<std::string> known = known_ids();
+    const size_t          known_before = known.size();
+    std::set<std::string> taken;
+    for (const auto& id : store.all_spool_ids())
+        if (const auto* sp = store.get_spool(id); sp && !marked_id(sp->note).empty())
+            taken.insert(id);
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& s : inv) {
+        const int marks = count_marked(store, s.id);
+        if (marks > 0) {
+            known.insert(s.id);
+            s_inv_pending.erase(s.id);
+            ++plan.linked;
+            if (marks > 1)
+                plan.twice.push_back(s.id);
+            continue;
+        }
+        if (s.empty()) {
+            ++plan.empty;
+            continue;
+        }
+        if (known.count(s.id)) {
+            ++plan.deleted;
+            continue;
+        }
+        if (auto it = s_inv_pending.find(s.id); it != s_inv_pending.end() && now - it->second < std::chrono::minutes(10)) {
+            ++plan.pending;
+            continue;
+        }
+        const SlotInventory      si = as_inventory(s);
+        std::vector<std::string> alike;
+        for (const auto& id : store.all_spool_ids())
+            if (const auto* sp = store.get_spool(id); sp && !taken.count(id) && looks_alike(si, *sp))
+                alike.push_back(id);
+        if (alike.empty())
+            plan.add.push_back(&s);
+        else
+            plan.check.push_back({&s, alike});
+    }
+    if (known.size() != known_before)
+        save_known_ids(known);
+    return plan;
+}
+
+bool send_create(const StoreSpool& s)
+{
+    auto* disp = GUI::wxGetApp().fila_manager_cloud_disp();
+    if (!disp)
+        return false;
+    if (++s_inv_tries[s.id] > 3)
+        return false;
+    s_inv_pending[s.id] = std::chrono::steady_clock::now();
+    const GUI::FilamentSpool sp = entry_for(s);
+    SPOOLEASE_LOG(info) << "SpoolEase: adding SpoolEase #" << s.id << " (" << sp.series << " " << sp.color_name
+                        << ") to the Filament Manager" << (sp.tag_uid.empty() ? "" : ", with its RFID");
+    disp->enqueue_push_create(sp);
+    return true;
+}
+
+std::string spool_text(const StoreSpool& s)
+{
+    std::string t = "#" + s.id + "  " + s.brand + " " + s.type + (s.subtype.empty() ? "" : " " + s.subtype) + " " + s.color_name;
+    t += s.weighed() ? "  (" + std::to_string(s.net()) + " g)" : "  (unopened, " + std::to_string(s.total) + " g)";
+    if (s.count > 1)
+        t += "  [SpoolEase stock count " + std::to_string(s.count) + "; one entry is added]";
+    return t;
+}
+
+// The sync dialog: what will be added, and the look-alikes to decide. Returns true on OK.
+bool show_inventory_dialog(wxWindow* parent, const InvPlan& plan, bool first_run)
+{
+    auto* store = GUI::wxGetApp().fila_manager_store();
+    if (!store)
+        return false;
+    wxDialog dlg(parent, wxID_ANY, "SpoolEase spools in the Filament Manager", wxDefaultPosition, wxDefaultSize,
+                 wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+    auto* top = new wxBoxSizer(wxVERTICAL);
+    std::string intro = std::to_string(plan.add.size()) + " SpoolEase spool" + (plan.add.size() == 1 ? "" : "s") +
+                        " to add to the Filament Manager, " + std::to_string(plan.check.size()) + " with a possible match to check. " +
+                        std::to_string(plan.linked) + " already linked, " + std::to_string(plan.empty) + " empty (skipped), " +
+                        std::to_string(plan.deleted) + " deleted from the Filament Manager earlier (not added back).";
+    if (first_run)
+        intro += "\n\nAfter you press Add, new SpoolEase spools are added automatically. Turn this off in the SpoolEase menu.";
+    if (!plan.twice.empty()) {
+        std::string ids;
+        for (const auto& id : plan.twice)
+            ids += (ids.empty() ? "#" : ", #") + id;
+        intro += "\n\nTwo Filament Manager entries carry the note of SpoolEase " + ids + "; remove one of the notes.";
+    }
+    auto* head = new wxStaticText(&dlg, wxID_ANY, wxString::FromUTF8(intro));
+    head->Wrap(dlg.FromDIP(640));
+    top->Add(head, 0, wxALL, dlg.FromDIP(10));
+
+    auto* scroll = new wxScrolledWindow(&dlg, wxID_ANY);
+    scroll->SetScrollRate(0, dlg.FromDIP(10));
+    auto* col = new wxBoxSizer(wxVERTICAL);
+    std::vector<std::pair<const StoreSpool*, wxCheckBox*>> adds;
+    for (const auto* s : plan.add) {
+        auto* cb = new wxCheckBox(scroll, wxID_ANY, wxString::FromUTF8("Add " + spool_text(*s)));
+        cb->SetValue(true);
+        col->Add(cb, 0, wxBOTTOM, dlg.FromDIP(4));
+        adds.push_back({s, cb});
+    }
+    std::vector<std::tuple<const StoreSpool*, std::vector<std::string>, wxChoice*>> checks;
+    if (!plan.check.empty()) {
+        col->AddSpacer(dlg.FromDIP(8));
+        col->Add(new wxStaticText(scroll, wxID_ANY, "Possible matches: link to an existing entry, or add as a new one."), 0, wxBOTTOM, dlg.FromDIP(6));
+        auto* grid = new wxFlexGridSizer(2, dlg.FromDIP(4), dlg.FromDIP(10));
+        grid->AddGrowableCol(1, 1);
+        for (const auto& [s, alike] : plan.check) {
+            grid->Add(new wxStaticText(scroll, wxID_ANY, wxString::FromUTF8(spool_text(*s))), 0, wxALIGN_CENTER_VERTICAL);
+            wxArrayString items;
+            items.Add("Decide later");
+            items.Add("Add as new");
+            for (const auto& id : alike) {
+                const auto* sp = store->get_spool(id);
+                char w[48];
+                std::snprintf(w, sizeof(w), " (%.0f g)", sp->net_weight);
+                items.Add(wxString::FromUTF8("Link to " + sp->brand + " " + sp->material_type + " " + sp->color_name + w));
+            }
+            auto* ch = new wxChoice(scroll, wxID_ANY, wxDefaultPosition, wxDefaultSize, items);
+            ch->SetSelection(0);
+            grid->Add(ch, 1, wxEXPAND);
+            checks.emplace_back(s, alike, ch);
+        }
+        col->Add(grid, 0, wxEXPAND);
+    }
+    scroll->SetSizer(col);
+    scroll->FitInside();
+    scroll->SetMinSize(wxSize(dlg.FromDIP(760), std::min(dlg.FromDIP(460), col->CalcMin().y + dlg.FromDIP(10))));
+    top->Add(scroll, 1, wxEXPAND | wxLEFT | wxRIGHT, dlg.FromDIP(10));
+    top->Add(dlg.CreateStdDialogButtonSizer(wxOK | wxCANCEL), 0, wxEXPAND | wxALL, dlg.FromDIP(10));
+    if (auto* ok = dynamic_cast<wxButton*>(dlg.FindWindow(wxID_OK)))
+        ok->SetLabel(first_run ? "Add" : "Apply");
+    if (auto* cancel = dynamic_cast<wxButton*>(dlg.FindWindow(wxID_CANCEL)))
+        cancel->SetLabel("Not now");
+    dlg.SetSizerAndFit(top);
+    dlg.CentreOnParent();
+    if (dlg.ShowModal() != wxID_OK)
+        return false;
+
+    int sent = 0, linked = 0;
+    for (const auto& [s, cb] : adds)
+        if (cb->GetValue() && send_create(*s))
+            ++sent;
+    std::set<std::string> used;
+    for (const auto& [s, alike, ch] : checks) {
+        const int sel = ch->GetSelection();
+        if (sel == 1 && send_create(*s))
+            ++sent;
+        else if (sel >= 2 && sel - 2 < int(alike.size()) && used.insert(alike[sel - 2]).second)
+            if (const auto* sp = store->get_spool(alike[sel - 2]); sp && write_mark(*sp, s->id, "picked in the inventory sync"))
+                ++linked;
+    }
+    SPOOLEASE_LOG(info) << "SpoolEase: inventory sync sent " << sent << " new entries and " << linked << " links";
+    return true;
+}
+
+class InventorySync : public wxEvtHandler
+{
+public:
+    InventorySync() : m_timer(this) { Bind(wxEVT_TIMER, &InventorySync::on_timer, this); }
+    void start()
+    {
+        if (!m_timer.IsRunning())
+            m_timer.Start(60000);
+    }
+    // step: 0 idle; 1 waiting for the pull asked for before writing
+    int         m_step{0};
+    std::string m_pull_mark;
+    bool        m_manual{false};
+
+    void fetch(bool force)
+    {
+        std::lock_guard<std::mutex> lock(s_inv_mutex);
+        if (s_inv_fetching || (!force && s_inv_loaded && std::chrono::steady_clock::now() - s_inv_time < std::chrono::minutes(10)))
+            return;
+        s_inv_fetching = true;
+        std::thread([]() {
+            std::string raw, error;
+            std::vector<StoreSpool> inv;
+            const bool ok = fetch_store_backup(raw, error) && parse_inventory(raw, inv, error);
+            std::lock_guard<std::mutex> lock(s_inv_mutex);
+            s_inv_fetching = false;
+            if (ok) {
+                s_inv        = std::move(inv);
+                s_inv_loaded = true;
+                s_inv_time   = std::chrono::steady_clock::now();
+                s_inv_error.clear();
+            } else {
+                s_inv_error = error.empty() ? "could not read SpoolEase" : error;
+                SPOOLEASE_LOG(warning) << "SpoolEase: inventory not read, nothing added: " << s_inv_error;
+            }
+        }).detach();
+    }
+
+    void tick()
+    {
+        auto* store = GUI::wxGetApp().fila_manager_store();
+        auto* disp  = GUI::wxGetApp().fila_manager_cloud_disp();
+        auto* agent = GUI::wxGetApp().getAgent();
+        if (!store || !disp || !agent || !agent->is_user_login())
+            return;
+        if (!m_manual && !inventory_sync_enabled())
+            return;
+        fetch(false);
+        std::vector<StoreSpool> inv;
+        {
+            std::lock_guard<std::mutex> lock(s_inv_mutex);
+            if (!s_inv_loaded || s_inv_fetching)
+                return;
+            inv = s_inv;
+        }
+        if (disp->is_pulling() || disp->last_synced_at().empty())
+            return;
+        if (m_step == 0) {
+            const InvPlan plan = make_inv_plan(inv, *store);
+            if (plan.add.empty() && !(m_manual && (!plan.check.empty() || !plan.twice.empty()))) {
+                if (m_manual) {
+                    m_manual = false;
+                    wxMessageBox(wxString::Format("Every SpoolEase spool is in the Filament Manager (%d linked, %d empty skipped, %d deleted there earlier).",
+                                                  plan.linked, plan.empty, plan.deleted),
+                                 "SpoolEase", wxOK | wxICON_INFORMATION);
+                }
+                return;
+            }
+            // Pull once more right before writing: another writer (the OrcaSlicer plugin, say) may have
+            // added the same spools since the last pull.
+            m_pull_mark = disp->last_synced_at();
+            m_step      = 1;
+            disp->enqueue_pull();
+            return;
+        }
+        if (disp->last_synced_at() == m_pull_mark)
+            return; // that pull has not finished yet
+        m_step = 0;
+        const InvPlan plan = make_inv_plan(inv, *store);
+        for (const auto& id : plan.twice)
+            SPOOLEASE_LOG(warning) << "SpoolEase: two Filament Manager entries carry SpoolEase #" << id << "; neither is trusted";
+        auto* cfg       = GUI::wxGetApp().app_config;
+        const bool confirmed = cfg && cfg->get("spoolease_fm_inventory_confirmed") == "1";
+        if (m_manual || !confirmed) {
+            const bool manual = m_manual;
+            m_manual = false;
+            if (!manual && s_inv_asked)
+                return;
+            s_inv_asked = true;
+            if (show_inventory_dialog(wxTheApp->GetTopWindow(), plan, !confirmed) && cfg && !confirmed)
+                cfg->set("spoolease_fm_inventory_confirmed", "1");
+            return;
+        }
+        int sent = 0;
+        for (const auto* s : plan.add)
+            if (sent < 5 && send_create(*s))
+                ++sent; // a few per minute; the rest follow on the next runs
+        if (!plan.check.empty())
+            SPOOLEASE_LOG(info) << "SpoolEase: " << plan.check.size()
+                                << " SpoolEase spools have a possible match in the Filament Manager; see SpoolEase > Sync Spools to Filament Manager...";
+    }
+
+private:
+    void on_timer(wxTimerEvent&) { tick(); }
+    wxTimer m_timer;
+};
+
+InventorySync& inventory_sync()
+{
+    static InventorySync sync;
+    return sync;
+}
+
+} // namespace
+
+bool inventory_sync_enabled()
+{
+    auto* cfg = GUI::wxGetApp().app_config;
+    return !cfg || cfg->get("spoolease_fm_inventory_sync") != "0";
+}
+
+void set_inventory_sync_enabled(bool on)
+{
+    if (auto* cfg = GUI::wxGetApp().app_config)
+        cfg->set("spoolease_fm_inventory_sync", on ? "1" : "0");
+    if (on)
+        inventory_sync().start();
+}
+
+void start_inventory_sync()
+{
+    inventory_sync().start();
+}
+
+void sync_inventory_now(wxWindow&)
+{
+    auto& sync    = inventory_sync();
+    sync.m_manual = true;
+    sync.m_step   = 0;
+    sync.fetch(true);
+    sync.start();
+    wxMessageBox("Reading SpoolEase and the Filament Manager. The list opens in a minute or so.", "SpoolEase", wxOK | wxICON_INFORMATION);
 }
 
 }} // namespace Slic3r::SpoolEase
