@@ -3025,6 +3025,383 @@ json tool_add_text(const json& args)
 }
 
 // ---------------------------------------------------------------------------------------------
+// Tools: filament presets
+// ---------------------------------------------------------------------------------------------
+
+// Keys that identify a preset or tie it to printers; never edited here.
+bool filament_identity_key(const std::string& key)
+{
+    static const std::set<std::string> keys = {"filament_settings_id", "inherits", "compatible_printers", "compatible_printers_condition",
+                                               "compatible_prints", "compatible_prints_condition", "filament_id", "setting_id",
+                                               "filament_extruder_variant", "version", "from", "name", "instantiation"};
+    return keys.count(key) > 0;
+}
+
+// Text settings that may be edited: the filament's G-code and notes.
+bool filament_text_key(const std::string& key, const ConfigOptionDef* def)
+{
+    if (!def || (def->type != coString && def->type != coStrings))
+        return false;
+    return key.find("gcode") != std::string::npos || key == "filament_notes";
+}
+
+// The filament preset a call is about: by name, or the one a slot uses.
+const Preset* target_filament_preset(const json& args, int& slot, std::string& err)
+{
+    PresetBundle& bundle = *wxGetApp().preset_bundle;
+    slot = 0;
+    std::string name;
+    if (arg_string(args, "name", name) && !name.empty()) {
+        const Preset* p = bundle.filaments.find_preset(name, false, true);
+        if (!p || p->name != name) {
+            err = "No filament preset is named exactly '" + name + "'. Use list_presets type filament.";
+            return nullptr;
+        }
+        return p;
+    }
+    slot = 1;
+    arg_int(args, "filament_slot", slot);
+    if (slot < 1 || slot > int(bundle.filament_presets.size())) {
+        err = "filament_slot must be 1 to " + std::to_string(bundle.filament_presets.size()) + " (or give name).";
+        return nullptr;
+    }
+    const Preset* p = bundle.filaments.find_preset(bundle.filament_presets[size_t(slot - 1)], false, true);
+    if (!p) {
+        err = "Slot " + std::to_string(slot) + "'s filament preset was not found.";
+        return nullptr;
+    }
+    return p;
+}
+
+json filament_preset_json(const Preset& p)
+{
+    PresetBundle& bundle = *wxGetApp().preset_bundle;
+    json slots = json::array();
+    for (size_t i = 0; i < bundle.filament_presets.size(); ++i)
+        if (bundle.filament_presets[i] == p.name)
+            slots.push_back(int(i + 1));
+    return {{"name", p.name},
+            {"kind", p.is_system ? "system" : p.is_default ? "default" : p.is_project_embedded ? "project" : "user"},
+            {"inherits", p.inherits()},
+            {"compatible_with_printer", p.is_compatible},
+            {"used_by_slots", slots}};
+}
+
+json option_value_json(const DynamicPrintConfig& cfg, const std::string& key)
+{
+    const ConfigOption* opt = cfg.option(key);
+    if (!opt)
+        return nullptr;
+    if (opt->type() == coString)
+        return static_cast<const ConfigOptionString*>(opt)->value;
+    if (opt->type() == coStrings) {
+        const auto& v = static_cast<const ConfigOptionStrings*>(opt)->values;
+        if (v.size() == 1)
+            return v.front();
+        return v;
+    }
+    return cfg.opt_serialize(key);
+}
+
+json tool_get_filament_params(const json& args)
+{
+    std::string   err;
+    int           slot = 0;
+    const Preset* p    = target_filament_preset(args, slot, err);
+    if (!p)
+        return error(err);
+    PresetBundle&             bundle = *wxGetApp().preset_bundle;
+    const DynamicPrintConfig& cfg    = p->config;
+    json values = json::object();
+    if (args.contains("keys") && args["keys"].is_array()) {
+        for (const json& k : args["keys"])
+            if (k.is_string())
+                values[k.get<std::string>()] = cfg.has(k.get<std::string>()) ? option_value_json(cfg, k.get<std::string>()) : json("(not a filament setting)");
+    } else {
+        // What the preset changes from its parent, its G-code, and the settings most often tuned.
+        static const std::vector<std::string> common = {"filament_flow_ratio", "nozzle_temperature", "nozzle_temperature_initial_layer",
+                                                        "hot_plate_temp", "textured_plate_temp", "cool_plate_temp", "eng_plate_temp",
+                                                        "filament_max_volumetric_speed", "pressure_advance", "enable_pressure_advance",
+                                                        "fan_min_speed", "fan_max_speed", "filament_retraction_length",
+                                                        "filament_retraction_speed", "filament_density", "filament_cost"};
+        for (const auto& k : common)
+            if (cfg.has(k))
+                values[k] = option_value_json(cfg, k);
+        for (const std::string& k : cfg.keys())
+            if (filament_text_key(k, print_config_def.get(k)))
+                values[k] = option_value_json(cfg, k);
+        if (const Preset* parent = bundle.filaments.get_preset_parent(*p); parent && parent != p) {
+            json changed = json::object();
+            for (const std::string& k : cfg.keys())
+                if (!filament_identity_key(k) && parent->config.has(k) && parent->config.opt_serialize(k) != cfg.opt_serialize(k))
+                    changed[k] = {{"value", option_value_json(cfg, k)}, {"parent", option_value_json(parent->config, k)}};
+            values["changed_from_parent"] = changed;
+        }
+    }
+    json res = {{"preset", filament_preset_json(*p)}, {"values", values}};
+    if (slot > 0)
+        res["filament_slot"] = slot;
+    return res;
+}
+
+// A short, line-based account of how a text setting changes.
+json text_change_json(const std::string& before, const std::string& after)
+{
+    std::vector<std::string> a, b;
+    boost::split(a, before, boost::is_any_of("\n"));
+    boost::split(b, after, boost::is_any_of("\n"));
+    json lines = json::array();
+    if (a.size() == b.size()) {
+        for (size_t i = 0; i < a.size(); ++i)
+            if (a[i] != b[i])
+                lines.push_back({{"line", int(i + 1)}, {"before", a[i]}, {"after", b[i]}});
+        return {{"changed_lines", lines}};
+    }
+    return {{"before", before}, {"after", after}};
+}
+
+std::string change_token(const std::string& target, const std::string& save_name, const DynamicPrintConfig& cfg, const std::set<std::string>& keys)
+{
+    std::string s = target + '\x1f' + save_name;
+    for (const auto& k : keys)
+        s += '\x1f' + k + '=' + cfg.opt_serialize(k);
+    char buf[20];
+    std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long) std::hash<std::string>{}(s));
+    return buf;
+}
+
+json tool_set_filament_params(const json& args)
+{
+    if (jobs_busy())
+        return error(BUSY_MSG);
+    std::string   err;
+    int           slot = 0;
+    const Preset* target = target_filament_preset(args, slot, err);
+    if (!target)
+        return error(err);
+    PresetBundle&     bundle = *wxGetApp().preset_bundle;
+    PresetCollection& coll   = bundle.filaments;
+
+    std::string action = "preview";
+    arg_string(args, "action", action);
+    if (action != "preview" && action != "save" && action != "save_as")
+        return error("action must be preview (default), save (overwrite this user preset) or save_as (a new user preset).");
+    std::string save_name = target->name;
+    if (action == "save_as") {
+        if (!arg_string(args, "new_name", save_name) || save_name.empty())
+            return error("save_as needs new_name.");
+        if (const Preset* existing = coll.find_preset(save_name, false, true); existing && existing->name == save_name)
+            return error("A filament preset named '" + save_name + "' already exists; pick another name, or edit that one with action save.");
+    } else if (action == "save" && !target->is_user()) {
+        return error("'" + target->name + "' is a " + std::string(target->is_system ? "Bambu system" : target->is_default ? "default" : "project-embedded") +
+                     " preset and cannot be overwritten. Use action save_as with new_name to make a user preset from it.");
+    }
+
+    DynamicPrintConfig cfg = target->config;
+    json changes = json::object();
+    json errors  = json::object();
+    std::set<std::string> touched;
+
+    if (args.contains("params")) {
+        if (!args["params"].is_object())
+            return error("params must be an object of setting: value.");
+        for (auto it = args["params"].begin(); it != args["params"].end(); ++it) {
+            const std::string&     key = it.key();
+            const ConfigOptionDef* def = print_config_def.get(key);
+            ConfigOption*          opt = cfg.option(key);
+            if (!def || !opt) {
+                errors[key] = "not a setting of this filament preset";
+                continue;
+            }
+            if (filament_identity_key(key)) {
+                errors[key] = "identifies the preset or its printers; not changed here";
+                continue;
+            }
+            if (filament_text_key(key, def)) {
+                if (!it.value().is_string()) {
+                    errors[key] = "give the whole text as a string (or use replace to fix part of it)";
+                    continue;
+                }
+                const std::string text = it.value().get<std::string>();
+                if (opt->type() == coString)
+                    static_cast<ConfigOptionString*>(opt)->value = text;
+                else
+                    for (auto& v : static_cast<ConfigOptionStrings*>(opt)->values)
+                        v = text;
+                touched.insert(key);
+                continue;
+            }
+            if (!settable_type(def->type)) {
+                errors[key] = "this kind of setting cannot be changed over MCP";
+                continue;
+            }
+            std::string text;
+            if (!to_config_text(it.value(), text)) {
+                errors[key] = "value must be a number, true/false, an enum name or an array of those";
+                continue;
+            }
+            // One value for a per-nozzle (vector) setting means the same value for every entry.
+            const auto* vec = dynamic_cast<const ConfigOptionVectorBase*>(opt);
+            if (vec && !it.value().is_array() && vec->size() > 1) {
+                std::vector<std::string> same(vec->size(), text);
+                text = boost::algorithm::join(same, ",");
+            }
+            std::unique_ptr<ConfigOption> cand(opt->clone());
+            bool ok = false;
+            try {
+                ok = cand->deserialize(text);
+            } catch (...) {
+                ok = false;
+            }
+            if (!ok) {
+                errors[key] = "invalid value for this setting";
+                continue;
+            }
+            if (const auto* cv = dynamic_cast<const ConfigOptionVectorBase*>(cand.get()); cv && vec && cv->size() != vec->size()) {
+                errors[key] = "give " + std::to_string(vec->size()) + " values (one per nozzle variant) or one for all";
+                continue;
+            }
+            bool in = in_range(cand.get(), def);
+            if (const auto* f = dynamic_cast<const ConfigOptionFloats*>(cand.get()))
+                for (double d : f->values)
+                    in = in && d >= def->min && d <= def->max;
+            if (const auto* n = dynamic_cast<const ConfigOptionInts*>(cand.get()))
+                for (int d : n->values)
+                    in = in && d >= def->min && d <= def->max;
+            if (!in) {
+                errors[key] = "out of range (" + std::to_string(def->min) + " to " + std::to_string(def->max) + ")";
+                continue;
+            }
+            opt->set(cand.get());
+            touched.insert(key);
+        }
+    }
+
+    // Find-and-replace in text settings, for fixing a typo without retyping the G-code.
+    if (args.contains("replace")) {
+        if (!args["replace"].is_array())
+            return error("replace must be a list of {key, find, with}.");
+        for (const json& r : args["replace"]) {
+            const std::string key  = r.value("key", "");
+            const std::string find = r.value("find", "");
+            const std::string with = r.value("with", "");
+            const ConfigOptionDef* def = print_config_def.get(key);
+            ConfigOption*          opt = cfg.option(key);
+            if (!opt || !filament_text_key(key, def)) {
+                errors["replace:" + key] = "replace works on this preset's G-code and notes settings only";
+                continue;
+            }
+            if (find.empty()) {
+                errors["replace:" + key] = "find is empty";
+                continue;
+            }
+            int count = 0;
+            auto fix = [&](std::string& s) {
+                for (size_t pos = s.find(find); pos != std::string::npos; pos = s.find(find, pos + with.size())) {
+                    s.replace(pos, find.size(), with);
+                    ++count;
+                }
+            };
+            if (opt->type() == coString)
+                fix(static_cast<ConfigOptionString*>(opt)->value);
+            else
+                for (auto& v : static_cast<ConfigOptionStrings*>(opt)->values)
+                    fix(v);
+            if (count == 0)
+                errors["replace:" + key] = "'" + find + "' does not occur in " + key;
+            else
+                touched.insert(key);
+        }
+    }
+
+    for (const auto& key : touched) {
+        if (target->config.opt_serialize(key) == cfg.opt_serialize(key))
+            continue;
+        const ConfigOptionDef* def = print_config_def.get(key);
+        if (filament_text_key(key, def)) {
+            const json b = option_value_json(target->config, key), a = option_value_json(cfg, key);
+            changes[key] = text_change_json(b.is_string() ? b.get<std::string>() : b.dump(), a.is_string() ? a.get<std::string>() : a.dump());
+        } else
+            changes[key] = {{"before", target->config.opt_serialize(key)}, {"after", cfg.opt_serialize(key)}};
+    }
+    std::set<std::string> changed_keys;
+    for (auto it = changes.begin(); it != changes.end(); ++it)
+        changed_keys.insert(it.key());
+    if (changed_keys.empty() && action != "save_as")
+        return {{"preset", filament_preset_json(*target)}, {"changes", changes}, {"errors", errors},
+                {"note", "Nothing would change."}};
+
+    const std::string token = change_token(target->name, save_name, cfg, changed_keys);
+    json res = {{"preset", filament_preset_json(*target)}, {"changes", changes}};
+    if (!errors.empty())
+        res["errors"] = errors;
+
+    if (action == "preview") {
+        res["confirm_token"] = token;
+        res["note"] = "Nothing was saved. Show these changes to the user; if they agree, call again with the same changes, "
+                      "action save (overwrite '" + target->name + "', allowed for user presets only) or save_as with new_name, "
+                      "and confirm_token.";
+        return res;
+    }
+
+    std::string given;
+    if (!arg_string(args, "confirm_token", given) || given != token)
+        return error("confirm_token is missing or does not match these changes. Preview them (action preview), show them to the "
+                     "user, then save with the token the preview returned.");
+    if (!errors.empty())
+        return error("Some changes were rejected (see a preview); nothing was saved. Fix or drop them first.");
+    if (coll.current_is_dirty())
+        return error("The Filament settings tab has unsaved changes to '" + coll.get_edited_preset().name +
+                     "'. Save or discard them in Bambu Studio first; nothing was saved.");
+
+    // Save as Bambu Studio's own Save does (only the difference from a system parent is written, and the
+    // cloud sync is told), then give the Filament tab back the preset it had selected.
+    const std::string prev     = coll.get_selected_preset_name();
+    const bool        existing = action == "save";
+    Preset            candidate = *target;
+    candidate.config = cfg;
+    coll.save_current_preset(save_name, false, false, &candidate);
+    Preset* saved = coll.find_preset(save_name, false, true);
+    if (!saved || saved->name != save_name)
+        return error("Bambu Studio did not save the preset.");
+    saved->sync_info = existing ? "update" : "create";
+    if (!existing && wxGetApp().is_user_login() && wxGetApp().getAgent())
+        saved->user_id = wxGetApp().getAgent()->get_user_id();
+    saved->save_info();
+    coll.select_preset_by_name(prev, true);
+    bundle.update_compatible(PresetSelectCompatibleType::Never);
+    if (Tab* tab = wxGetApp().get_tab(Preset::TYPE_FILAMENT)) {
+        tab->load_current_preset();
+        tab->update_tab_ui(true);
+    }
+
+    json reassigned = json::array();
+    if (action == "save_as" && slot > 0 && arg_bool(args, "use_in_slot", true)) {
+        const size_t idx = size_t(slot - 1);
+        const std::string old = bundle.filament_presets[idx];
+        bundle.set_filament_preset(idx, save_name);
+        if (plater()->on_filament_change(idx))
+            reassigned.push_back(slot);
+        else {
+            bundle.set_filament_preset(idx, old);
+            plater()->on_filament_change(idx);
+        }
+    }
+    // Slots using the preset pick up the saved values.
+    for (size_t i = 0; i < bundle.filament_presets.size(); ++i)
+        if (bundle.filament_presets[i] == save_name && !(reassigned.size() && int(i + 1) == slot))
+            plater()->on_filament_change(i);
+    plater()->sidebar().update_presets(Preset::TYPE_FILAMENT);
+
+    res["saved"] = filament_preset_json(*saved);
+    if (!reassigned.empty())
+        res["now_used_by_slot"] = slot;
+    res["note"] = existing ? "Saved over the user preset; Bambu Studio syncs it to the Bambu cloud if you are signed in. Slice again to use it."
+                           : "Saved as a new user preset; Bambu Studio syncs it to the Bambu cloud if you are signed in. Slice again to use it.";
+    return res;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Definitions
 // ---------------------------------------------------------------------------------------------
 
@@ -3064,6 +3441,8 @@ const std::vector<ToolEntry>& entries()
         {"get_warnings", &tool_get_warnings},
         {"list_presets", &tool_list_presets},
         {"select_preset", &tool_select_preset},
+        {"get_filament_params", &tool_get_filament_params},
+        {"set_filament_params", &tool_set_filament_params},
         {"get_object_settings", &tool_get_object_settings},
         {"set_object_settings", &tool_set_object_settings},
         {"open_project", &tool_open_project},
@@ -3292,6 +3671,26 @@ void append_tool_definitions(json& tools)
                 {"font", {{"type", "string"}}}, {"bold", {{"type", "boolean"}}}, {"italic", {{"type", "boolean"}}},
                 {"engrave", {{"type", "boolean"}}}},
                {"text", "position"}));
+    add("get_filament_params", "Shows a filament preset's settings: by name, or the preset a filament_slot uses (default slot 1). "
+                               "Without keys: its G-code and notes, the settings most often tuned, and what it changes from its "
+                               "parent preset. keys: exactly these settings. Also says whether it is a user or system preset.",
+        schema({{"filament_slot", {{"type", "integer"}, {"minimum", 1}}}, {"name", {{"type", "string"}}},
+                {"keys", {{"type", "array"}, {"items", {{"type", "string"}}}}}}));
+    add("set_filament_params", "Edits a filament preset (by name, or the one filament_slot uses). params: setting values (numbers, "
+                               "enums, true/false; one value for a per-nozzle setting sets all its entries) and G-code/notes text. "
+                               "replace: [{key, find, with}] fixes part of a G-code or notes text. action preview (default) saves "
+                               "nothing and returns the changes and a confirm_token; show them to the user. If they agree, call "
+                               "again with the same changes, the token and action save (overwrites the preset; user presets only, "
+                               "never Bambu's system presets) or save_as with new_name (a new user preset, then used in filament_slot "
+                               "unless use_in_slot is false). Refused while the Filament tab has unsaved edits.",
+        schema({{"filament_slot", {{"type", "integer"}, {"minimum", 1}}}, {"name", {{"type", "string"}}},
+                {"params", {{"type", "object"}}},
+                {"replace", {{"type", "array"}, {"items", {{"type", "object"},
+                             {"properties", {{"key", {{"type", "string"}}}, {"find", {{"type", "string"}}}, {"with", {{"type", "string"}}}}},
+                             {"required", json::array({"key", "find", "with"})}}}}},
+                {"action", {{"type", "string"}, {"enum", {"preview", "save", "save_as"}}}},
+                {"new_name", {{"type", "string"}}}, {"confirm_token", {{"type", "string"}}},
+                {"use_in_slot", {{"type", "boolean"}}}}));
     add("list_fonts", "Lists the fonts installed on this computer, for add_text. query filters by name.",
         schema({{"query", {{"type", "string"}}}}));
 }
