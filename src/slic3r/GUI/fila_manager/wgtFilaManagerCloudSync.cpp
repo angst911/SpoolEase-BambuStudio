@@ -12,6 +12,7 @@
 #include <wx/app.h>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <set>
 #include "libslic3r/Log.hpp"
 
@@ -35,6 +36,53 @@ nlohmann::json extract_cloud_list(const nlohmann::json& data)
     if (data.contains("filaments") && data["filaments"].is_array())
         return data["filaments"];
     return nlohmann::json::array();
+}
+
+// The cloud list is paged (the client asks for 20 by default). Fetch every page and hand over one
+// { total, hits } reply; a failed page, or fewer entries than the reported total, fails the pull,
+// because the merge drops local entries missing from the reply.
+void list_all_spools(wgtFilaManagerCloudClient* client, std::shared_ptr<nlohmann::json> acc,
+                     wgtFilaManagerCloudClient::SuccessFn on_ok, wgtFilaManagerCloudClient::ErrorFn on_err)
+{
+    constexpr int page = 100;
+    const int     offset = static_cast<int>(acc->size());
+    client->list_spools({{"offset", std::to_string(offset)}, {"limit", std::to_string(page)}},
+        [client, acc, on_ok, on_err, offset](const nlohmann::json& data) {
+            const nlohmann::json hits = extract_cloud_list(data);
+            // A reply that ignores the offset repeats entries; count only new ids, and fail when a page
+            // brings none.
+            std::set<std::string> seen;
+            for (const auto& h : *acc)
+                if (h.is_object() && h.contains("id")) seen.insert(h["id"].dump());
+            size_t fresh = 0;
+            for (const auto& h : hits)
+                if (!(h.is_object() && h.contains("id")) || seen.insert(h["id"].dump()).second) {
+                    acc->push_back(h);
+                    ++fresh;
+                }
+            long long total = -1;
+            for (const auto* d : {&data, data.contains("data") ? &data["data"] : &data})
+                if (d->is_object() && d->contains("total") && (*d)["total"].is_number_integer())
+                    total = (*d)["total"].get<long long>();
+            const bool more = total >= 0 ? static_cast<long long>(acc->size()) < total : static_cast<int>(hits.size()) >= page;
+            if (more && fresh == 0) {
+                BOOST_LOG_TRIVIAL(warning) << "[FilaCloudSync] pull: cloud reports " << total << " spools but sent " << acc->size();
+                if (on_err) on_err(0, "incomplete spool list");
+                return;
+            }
+            if (more && offset / page < 100) {
+                wxTheApp->CallAfter([client, acc, on_ok, on_err]() { list_all_spools(client, acc, on_ok, on_err); });
+                return;
+            }
+            if (more) {
+                if (on_err) on_err(0, "spool list too long");
+                return;
+            }
+            BOOST_LOG_TRIVIAL(info) << "[FilaCloudSync] pull: " << acc->size() << " spools in " << (offset / page + 1) << " page(s)";
+            nlohmann::json all = {{"total", acc->size()}, {"hits", *acc}};
+            if (on_ok) on_ok(all);
+        },
+        on_err);
 }
 
 // Cloud error callbacks hand us the raw HTTP response body in `err` (see
@@ -366,7 +414,7 @@ void wgtFilaManagerCloudSync::pull_from_cloud()
                                    "Starting pull_from_cloud merge",
                                    nlohmann::json::object());
 
-    m_client->list_spools({},
+    list_all_spools(m_client, std::make_shared<nlohmann::json>(nlohmann::json::array()),
         [this](const nlohmann::json& data) {
             wxTheApp->CallAfter([this, data]() {
                 try {
