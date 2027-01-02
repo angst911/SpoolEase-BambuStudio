@@ -2030,8 +2030,19 @@ json tool_edit_part(const json& args)
                 return error("This is the object's last solid part; it cannot become a modifier or negative part.");
         }
     }
-    if (!changed && !rename && new_type == v->type())
-        return error("Nothing to change. Give center, move, rotate, size, name or type.");
+    int filament = -1;
+    if (args.contains("filament")) {
+        if (!args["filament"].is_number_integer())
+            return error("filament must be a whole number: 1 for the first filament, 0 for the object's own.");
+        filament = args["filament"].get<int>();
+        const int count = int(wxGetApp().plater()->get_extruder_colors_from_plater_config().size());
+        if (filament < 0 || filament > count)
+            return error("filament must be 0 (the object's own) to " + std::to_string(count) + ".");
+        if (new_type != ModelVolumeType::MODEL_PART && new_type != ModelVolumeType::PARAMETER_MODIFIER)
+            return error("Only solid parts and modifiers print with a filament; this part is a " + volume_type(new_type) + ".");
+    }
+    if (!changed && !rename && new_type == v->type() && filament < 0)
+        return error("Nothing to change. Give center, move, rotate, size, name, type or filament.");
 
     std::vector<int> idxs;
     const auto       order_before = volume_order(obj);
@@ -2043,6 +2054,10 @@ json tool_edit_part(const json& args)
             v->name = name;
         if (new_type != v->type())
             v->set_type(new_type);
+        if (filament == 0)
+            v->config.erase("extruder");
+        else if (filament > 0)
+            v->config.set_key_value("extruder", new ConfigOptionInt(filament));
         idxs = refresh_parts(obj_idx, {v});
     }
     json res = {{"object", object_json(obj_idx)}, {"part", part_json(obj, size_t(idxs.front()))}};
@@ -2756,12 +2771,18 @@ json tool_cut_object(const json& args)
         // As the Cut tool does: connector positions are plate directions relative to the instance's offset.
         obj->cut_connectors.clear();
         for (const Conn& c : conns) {
-            // The hole grows by height_tolerance split over its two ends, so pass twice the clearance wanted at the bottom.
+            // Bambu Studio deepens a connector hole by height_tolerance and then shifts it by half of that along
+            // the normal (less 0.05 mm for plugs and snaps). A dowel's hole is two-sided: pass 2*clearance and
+            // pre-shift it back so each half gets the clearance at its bottom. A plug's pocket is one-sided:
+            // pass clearance + 0.05 so the pocket ends up exactly clearance deeper than the peg.
             // A dowel's height is its whole length, centred on the plane (the Cut tool doubles its own half-length value).
-            CutConnector cc(c.p - off, rot, float(c.d / 2.), float(c.h), float(c.c), float(2. * c.hc), c.a);
-            if (c.a.type == CutConnectorType::Dowel)
+            const bool dowel = c.a.type == CutConnectorType::Dowel;
+            CutConnector cc(c.p - off, rot, float(c.d / 2.), float(c.h), float(c.c),
+                            float(dowel ? 2. * c.hc : c.hc + (c.hc > 0. ? 0.05 : 0.)), c.a);
+            if (dowel) {
                 ++dowels;
-            else
+                cc.pos -= normal * c.hc;
+            } else
                 cc.pos += normal * 0.5 * double(cc.height);
             obj->cut_connectors.push_back(cc);
         }
@@ -2958,6 +2979,13 @@ json tool_add_text(const json& args)
         return error("The font '" + tp.font + "' is not installed. See list_fonts.");
     tp.bold   = arg_bool(args, "bold", false);
     tp.italic = arg_bool(args, "italic", false);
+    const bool engrave = arg_bool(args, "engrave", false);
+    if (engrave) {
+        // The Text tool's thickness is the height above the surface and embed_depth adds to it below: sink it by
+        // depth and leave 0.2 mm above, so the cut goes cleanly through the surface.
+        tp.embed_depth = tp.depth;
+        tp.depth       = 0.2f;
+    }
 
     // The solid part the point is on.
     ModelObject* obj  = plater()->model().objects[obj_idx];
@@ -2977,13 +3005,20 @@ json tool_add_text(const json& args)
         return error("Bambu Studio's Text tool is not available.");
     if (!gizmo->mcp_create_text(obj_idx, inst, vol, position, n, tp, err))
         return error(err);
-    return {{"status", "creating"},
-            {"object", object_json(obj_idx)},
-            {"notes", json::array({"Bambu Studio's Text tool makes the text in the background and then opens on it (list_plates shows "
-                                   "'busy' until it is done). It is a real text part: the user can edit words, font and size in the "
-                                   "Text tool. It is raised (a part); to engrave, change its type to negative_volume with edit_part, "
-                                   "and to print it in another colour set its extruder with set_object_settings (volume_index from "
-                                   "get_object_settings; the new part is named text_shape). undo reverts."})}};
+    json notes = json::array({"Bambu Studio's Text tool makes the text in the background and then opens on it (list_plates shows "
+                              "'busy' until it is done). It is a real text part named text_shape: the user can edit words, font "
+                              "and size in the Text tool. The next add_text closes the Text tool first.",
+                              "Undo takes two steps for a new text.",
+                              "size is the font size: capital letters come out about 0.74 x size tall. The total thickness is "
+                              "depth + embed_depth. Long text can run past the edge of the face; check the part's size.",
+                              "To print it in another colour: edit_part with filament (volume_index from get_object_settings)."});
+    if (engrave)
+        notes.push_back("Engraving: the text reaches " + std::to_string(tp.embed_depth).substr(0, 4) + " mm into the surface. Once it "
+                        "is made, change its type to negative_volume with edit_part to cut it into the part.");
+    else
+        notes.push_back("It is raised. To engrave, add it with engrave true (or embed_depth equal to depth) and then make it a "
+                        "negative_volume with edit_part; a raised text made negative only cuts air.");
+    return {{"status", "creating"}, {"object", object_json(obj_idx)}, {"undo_steps", 2}, {"notes", notes}};
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3168,13 +3203,16 @@ void append_tool_definitions(json& tools)
                 {"counterbore", {{"type", "object"}}}, {"countersink", {{"type", "object"}}}},
                {"position", "diameter"}));
     add("edit_part", "Changes one part of an object (volume_index from get_object_settings): center or move [dx, dy, dz] in plate mm, "
-                     "rotate [x, y, z] degrees about its center, size [x, y, z] mm, name, or type (modifier, support_blocker, "
-                     "support_enforcer, negative_volume, part). Its settings are changed with set_object_settings and volume_index. Undoable.",
+                     "rotate [x, y, z] degrees about its center, size [x, y, z] mm, name, type (modifier, support_blocker, "
+                     "support_enforcer, negative_volume, part), or filament (the filament number it prints with, e.g. text "
+                     "in another colour; 0 = the object's own). Other settings are changed with set_object_settings and "
+                     "volume_index. Undoable.",
         schema({{"object_id", k_object_id}, {"object_index", k_object_index}, {"object_name", k_object_name},
                 {"volume_index", {{"type", "integer"}, {"minimum", 0}}},
                 {"center", k_vec3}, {"move", k_vec3}, {"rotate", k_vec3}, {"size", k_vec3},
                 {"name", {{"type", "string"}}},
-                {"type", {{"type", "string"}, {"enum", {"modifier", "support_blocker", "support_enforcer", "negative_volume", "part"}}}}},
+                {"type", {{"type", "string"}, {"enum", {"modifier", "support_blocker", "support_enforcer", "negative_volume", "part"}}}},
+                {"filament", {{"type", "integer"}, {"minimum", 0}}}},
                {"volume_index"}));
     add("delete_part", "Deletes one part, modifier, blocker or negative part of an object (volume_index from get_object_settings). "
                        "The last solid part cannot be deleted. Undoable.",
@@ -3235,8 +3273,9 @@ void append_tool_definitions(json& tools)
                 {"into", {{"type", "string"}, {"enum", {"objects", "parts"}}}}, {"volume_index", {{"type", "integer"}, {"minimum", 0}}}}));
     add("add_text", "Adds text with Bambu Studio's own Text tool, so it stays editable there: one or more lines (\\n), at "
                     "position on the object's surface with normal its outward direction (both from find_surface; normal defaults "
-                    "to up). size is the letter height (mm, default 10), depth the text's thickness (default 1), embed_depth how "
-                    "far it is sunk into the surface (default 0), char_gap the extra space between letters (kerning), line_gap "
+                    "to up). size is the font size (mm, default 10; capitals are about 0.74 x size tall), depth the text's height "
+                    "above the surface (default 1), embed_depth how far it also reaches into the surface (default 0), engrave true to "
+                    "sink it by depth for cutting (then make it a negative_volume with edit_part), char_gap the extra space between letters (kerning), line_gap "
                     "between lines, align left/center/right, rotation in degrees about the normal, font (list_fonts) with bold and "
                     "italic. surface: surface (default, wraps onto curved faces), surface_horizontal (on the surface but kept "
                     "level), per_character (each letter on the surface), or flat. Runs in the background; undoable.",
@@ -3247,7 +3286,8 @@ void append_tool_definitions(json& tools)
                 {"align", {{"type", "string"}, {"enum", {"left", "center", "right"}}}},
                 {"surface", {{"type", "string"}, {"enum", {"surface", "surface_horizontal", "per_character", "flat"}}}},
                 {"rotation", {{"type", "number"}}},
-                {"font", {{"type", "string"}}}, {"bold", {{"type", "boolean"}}}, {"italic", {{"type", "boolean"}}}},
+                {"font", {{"type", "string"}}}, {"bold", {{"type", "boolean"}}}, {"italic", {{"type", "boolean"}}},
+                {"engrave", {{"type", "boolean"}}}},
                {"text", "position"}));
     add("list_fonts", "Lists the fonts installed on this computer, for add_text. query filters by name.",
         schema({{"query", {{"type", "string"}}}}));

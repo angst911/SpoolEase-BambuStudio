@@ -4852,9 +4852,14 @@ bool Slic3r::GUI::StyleNameEditDialog::check_empty_or_iillegal_character(const s
 bool GLGizmoText::mcp_create_text(int object_idx, int instance_idx, int volume_idx, const Vec3d &hit_world, const Vec3d &normal_world,
                                   const McpTextParams &p, std::string &err)
 {
+    // A previous text (or the user's) may still be open in the Text tool: close it first, which keeps that
+    // text as it is, just as clicking away from it does.
     if (m_parent.get_gizmos_manager().get_current_type() == GLGizmosManager::Text) {
-        err = "The Text tool is open; close it first.";
-        return false;
+        m_parent.get_gizmos_manager().open_gizmo(GLGizmosManager::Text);
+        if (m_parent.get_gizmos_manager().get_current_type() == GLGizmosManager::Text) {
+            err = "The Text tool is open and would not close; close it in Bambu Studio and try again.";
+            return false;
+        }
     }
     Selection &selection = m_parent.get_selection();
     const ModelObjectPtrs &objects = selection.get_model()->objects;
@@ -4886,8 +4891,8 @@ bool GLGizmoText::mcp_create_text(int object_idx, int instance_idx, int volume_i
     fp.char_gap = static_cast<int>(m_text_gap);
     m_line_gap  = p.line_gap;
     set_style_line_gap(m_style_manager, m_line_gap);
-    if (p.align >= 0)
-        fp.align.first = FontProp::HorizontalAlign(p.align);
+    // The style keeps the last alignment; a call without one means centred, not "as last time".
+    fp.align.first = p.align >= 0 ? FontProp::HorizontalAlign(p.align) : FontProp::HorizontalAlign::center;
     m_surface_type = TextInfo::TextType(p.surface_type);
     if (!process(false, std::nullopt, false)) {
         err = "Bambu Studio's Text tool has no usable font, or the text is empty.";
@@ -4908,8 +4913,14 @@ bool GLGizmoText::mcp_create_text(int object_idx, int instance_idx, int volume_i
     m_rr = {Vec2d::Zero(), volume_idx, (vt.inverse() * hit_world).cast<float>(),
             (tran.get_matrix_no_offset().inverse() * n).normalized().cast<float>()};
     Transform3d surface_trmat = create_transformation_onto_surface(hit_world, n, UP_LIMIT);
-    if (std::abs(p.rotation_deg) > 1e-9)
-        surface_trmat = surface_trmat * Eigen::AngleAxisd(Geometry::deg2rad(p.rotation_deg), Vec3d::UnitZ());
+    // The Text tool rebuilds a new text's placement from m_rotate_angle (and saves it in the 3MF), so the
+    // rotation goes there and into the style, as the tool's own angle input does.
+    double angle = Geometry::deg2rad(p.rotation_deg);
+    Geometry::to_range_pi_pi(angle);
+    m_rotate_angle                    = float(Geometry::rad2deg(angle));
+    m_style_manager.get_style().angle = std::abs(angle) < 1e-9 ? std::optional<float>() : std::optional<float>(float(angle));
+    if (std::abs(angle) > 1e-9)
+        surface_trmat = surface_trmat * Eigen::AngleAxisd(angle, Vec3d::UnitZ());
     m_text_tran_in_object.set_from_transform(mo->instances[instance_idx]->get_matrix().inverse() * surface_trmat);
     m_text_position_in_world = hit_world;
     m_text_normal_in_world   = n.cast<float>();
