@@ -55,34 +55,61 @@ std::string mark_for(const std::string& spool_id)
     return "SpoolEase #" + spool_id;
 }
 
-std::string lower(std::string s)
+// Brand, material and colour names as SpoolEase and the Filament Manager write them differ in small
+// ways ("Bambu" / "Bambu Lab", "Sunlu" / "SUNLU", "Light Gray" / "Light Grey"); compare a plain form.
+std::string plain_name(const std::string& text)
 {
-    for (auto& c : s)
-        c = char(std::tolower(static_cast<unsigned char>(c)));
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
-        s.pop_back();
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
-        s.erase(s.begin());
-    return s;
+    std::string out;
+    for (unsigned char c : text)
+        if (std::isalnum(c))
+            out.push_back(char(std::tolower(c)));
+    return out;
 }
 
-bool same_text(const std::string& a, const std::string& b)
+std::string plain_brand(const std::string& brand)
 {
-    return lower(a) == lower(b);
+    std::string b = plain_name(brand);
+    for (const char* tail : {"lab", "labs", "3d", "filament", "filaments"}) {
+        const std::string t = tail;
+        if (b.size() > t.size() + 2 && b.compare(b.size() - t.size(), t.size(), t) == 0)
+            b.erase(b.size() - t.size());
+    }
+    return b;
 }
 
-// SpoolEase spool and Filament Manager spool describe the same kind of filament.
+std::string plain_colour(const std::string& colour)
+{
+    std::string c = plain_name(colour);
+    for (size_t pos = c.find("grey"); pos != std::string::npos; pos = c.find("grey", pos))
+        c.replace(pos, 4, "gray");
+    return c;
+}
+
+// "PLA", "PLA+" and "PLA Plus" are one material family; the series/subtype carries the rest.
+std::string plain_material(const std::string& material)
+{
+    std::string m = plain_name(material);
+    if (m.size() > 6 && m.compare(m.size() - 4, 4, "plus") == 0)
+        m.erase(m.size() - 4);
+    return m;
+}
+
+enum class Likeness { Other, Near, Same };
+
+// How closely a Filament Manager spool matches the SpoolEase spool: Same when brand, material and
+// colour agree (where both give them), Near when only the material does, Other otherwise.
+Likeness likeness(const SlotInventory& inv, const GUI::FilamentSpool& sp)
+{
+    if (plain_material(inv.material_type) != plain_material(sp.material_type))
+        return Likeness::Other;
+    const bool brand_ok  = inv.brand.empty() || sp.brand.empty() || plain_brand(inv.brand) == plain_brand(sp.brand);
+    const bool colour_ok = inv.color_name.empty() || sp.color_name.empty() || plain_colour(inv.color_name) == plain_colour(sp.color_name);
+    return brand_ok && colour_ok ? Likeness::Same : Likeness::Near;
+}
+
 bool looks_alike(const SlotInventory& inv, const GUI::FilamentSpool& sp)
 {
-    if (sp.status == "archived")
-        return false;
-    if (!same_text(inv.material_type, sp.material_type))
-        return false;
-    if (!inv.brand.empty() && !sp.brand.empty() && !same_text(inv.brand, sp.brand))
-        return false;
-    if (!inv.color_name.empty() && !sp.color_name.empty() && !same_text(inv.color_name, sp.color_name))
-        return false;
-    return true;
+    return sp.status != "archived" && likeness(inv, sp) == Likeness::Same;
 }
 
 const GUI::FilamentSpool* find_marked(const GUI::wgtFilaManagerStore& store, const std::string& spool_id)
@@ -121,7 +148,7 @@ struct LoadedSlot
     std::string   ams_id;
     std::string   slot_id;
     std::string   label;
-    SlotInventory inv;
+    SlotInventory inv; // spool_id empty: SpoolEase has no spool for this tray
 };
 
 std::string slot_label(const std::string& ams_id, const std::string& slot_id)
@@ -142,7 +169,7 @@ std::string slot_label(const std::string& ams_id, const std::string& slot_id)
     return std::string(1, char('A' + ams)) + std::to_string(slot + 1);
 }
 
-// Every tray of the printer that SpoolEase has a spool for.
+// Every loaded tray of the printer, with SpoolEase's spool where it has one.
 std::vector<LoadedSlot> loaded_slots(MachineObject* obj)
 {
     std::vector<LoadedSlot> out;
@@ -162,10 +189,8 @@ std::vector<LoadedSlot> loaded_slots(MachineObject* obj)
         s.ams_id   = std::to_string(id.first);
         s.slot_id  = std::to_string(id.second);
         s.label    = slot_label(s.ams_id, s.slot_id);
-        const auto inv = slot_inventory(s.dev_id, s.ams_id, s.slot_id);
-        if (!inv || inv->spool_id.empty())
-            return;
-        s.inv = *inv;
+        if (const auto inv = slot_inventory(s.dev_id, s.ams_id, s.slot_id))
+            s.inv = *inv;
         out.push_back(s);
     };
     for (auto& [ams_id, ams] : fila->GetAmsList()) {
@@ -232,9 +257,9 @@ void learn_fila_links(MachineObject* obj)
             return; // SpoolEase's spool is linked to some other Filament Manager spool
         // The AMS 2 Pro shares one reader between slots and can report a neighbour's tag; only
         // learn when SpoolEase's record of the slot is the same filament as the tag says.
-        if (!looks_alike(*inv, *tagged) || lower(inv->brand).find("bambu") == std::string::npos)
+        if (!looks_alike(*inv, *tagged) || plain_brand(inv->brand) != "bambu")
             return;
-        if (!same_text(tray.m_fila_type, tagged->material_type))
+        if (plain_name(tray.m_fila_type) != plain_name(tagged->material_type))
             return;
         if (write_mark(*tagged, inv->spool_id, "Bambu tag read in the AMS"))
             s_learned.insert(tagged->spool_id);
@@ -268,7 +293,9 @@ void show_fila_link_dialog(wxWindow& parent)
     struct Row
     {
         LoadedSlot                       slot;
-        std::vector<std::string>         candidates; // Filament Manager spool ids
+        std::vector<std::string>         candidates; // Filament Manager spool ids: look-alikes, same material, the rest
+        size_t                           exact{0};
+        size_t                           near{0};
         wxChoice*                        choice{nullptr};
     };
     std::vector<Row> rows;
@@ -278,24 +305,45 @@ void show_fila_link_dialog(wxWindow& parent)
             taken.insert(id);
 
     int linked = 0;
+    std::vector<std::string> unknown; // loaded trays SpoolEase has no spool for
     for (const auto& s : loaded_slots(obj)) {
+        if (s.inv.spool_id.empty()) {
+            unknown.push_back(s.label);
+            continue;
+        }
         if (find_marked(*store, s.inv.spool_id)) {
             ++linked;
             continue;
         }
         Row r;
         r.slot = s;
+        // Every unlinked, unarchived spool is offered; the likeliest come first. The user decides.
+        std::vector<std::string> near, other;
         for (const auto& id : store->all_spool_ids()) {
             const auto* sp = store->get_spool(id);
-            if (sp && !taken.count(id) && looks_alike(s.inv, *sp))
-                r.candidates.push_back(id);
+            if (!sp || taken.count(id) || sp->status == "archived")
+                continue;
+            const Likeness l = likeness(s.inv, *sp);
+            (l == Likeness::Same ? r.candidates : l == Likeness::Near ? near : other).push_back(id);
         }
+        r.exact = r.candidates.size();
+        r.candidates.insert(r.candidates.end(), near.begin(), near.end());
+        r.near = r.candidates.size();
+        r.candidates.insert(r.candidates.end(), other.begin(), other.end());
         rows.push_back(r);
     }
 
+    std::string unknown_text;
+    for (const auto& u : unknown)
+        unknown_text += (unknown_text.empty() ? "" : ", ") + u;
+    if (!unknown_text.empty())
+        unknown_text = "SpoolEase has no spool for " + unknown_text + ", so those trays can't be linked here. "
+                       "Assign a spool to them in SpoolEase first.";
+
     if (rows.empty()) {
         wxMessageBox(wxString::Format("All %d SpoolEase spools loaded in %s are linked to the Filament Manager.", linked,
-                                      wxString::FromUTF8(obj->get_dev_name())),
+                                      wxString::FromUTF8(obj->get_dev_name())) +
+                         (unknown_text.empty() ? wxString() : "\n\n" + wxString::FromUTF8(unknown_text)),
                      "SpoolEase", wxOK | wxICON_INFORMATION, &parent);
         return;
     }
@@ -309,6 +357,11 @@ void show_fila_link_dialog(wxWindow& parent)
         "added to that spool's note. Nothing is written for rows left on \"Don't link\".");
     intro->Wrap(dlg.FromDIP(560));
     top->Add(intro, 0, wxALL, dlg.FromDIP(10));
+    if (!unknown_text.empty()) {
+        auto* missing = new wxStaticText(&dlg, wxID_ANY, wxString::FromUTF8(unknown_text));
+        missing->Wrap(dlg.FromDIP(560));
+        top->Add(missing, 0, wxLEFT | wxRIGHT | wxBOTTOM, dlg.FromDIP(10));
+    }
 
     auto* scroll = new wxScrolledWindow(&dlg, wxID_ANY);
     scroll->SetScrollRate(0, dlg.FromDIP(10));
@@ -318,10 +371,10 @@ void show_fila_link_dialog(wxWindow& parent)
         const std::string who = r.slot.label + "  #" + display_spool_id(r.slot.inv.spool_id) + "  " + display_spool_details(r.slot.inv);
         grid->Add(new wxStaticText(scroll, wxID_ANY, wxString::FromUTF8(who)), 0, wxALIGN_CENTER_VERTICAL);
         wxArrayString items;
-        items.Add(r.candidates.empty() ? "No look-alike spool in the Filament Manager" : "Don't link");
-        for (const auto& id : r.candidates) {
-            const auto* sp = store->get_spool(id);
-            std::string text = sp->brand + " " + sp->material_type + (sp->series.empty() ? "" : " " + sp->series) + " " + sp->color_name;
+        items.Add(r.candidates.empty() ? "No unlinked spool in the Filament Manager" : "Don't link");
+        for (size_t ci = 0; ci < r.candidates.size(); ++ci) {
+            const auto* sp = store->get_spool(r.candidates[ci]);
+            std::string text = std::string(ci < r.exact ? "" : ci < r.near ? "(other brand/colour) " : "(other material) ") + sp->brand + " " + sp->material_type + (sp->series.empty() ? "" : " " + sp->series) + " " + sp->color_name;
             char buf[48];
             std::snprintf(buf, sizeof(buf), "  (%.0f g left)", sp->net_weight);
             text += buf;
