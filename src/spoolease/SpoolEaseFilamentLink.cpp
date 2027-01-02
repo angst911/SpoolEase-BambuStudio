@@ -9,7 +9,11 @@
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
 #include "slic3r/GUI/DeviceCore/DevManager.h"
 #include "slic3r/GUI/fila_manager/wgtFilaManagerCloudDispatcher.h"
+#include "slic3r/GUI/fila_manager/wgtFilaManagerColorType.h"
 #include "slic3r/GUI/fila_manager/wgtFilaManagerStore.h"
+#include "slic3r/GUI/EncodedFilament.hpp"
+#include "libslic3r/AppConfig.hpp"
+#include "libslic3r/PresetBundle.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -232,6 +236,17 @@ std::map<std::string, std::chrono::steady_clock::time_point> s_last_learn;
 std::set<std::string> s_learned; // Filament Manager spool ids marked this session
 std::map<std::string, std::string> s_last_reason; // per tray: the last link reason logged
 
+// LAN-mode auto-add state, per Bambu spool uuid.
+struct AddState
+{
+    std::string                           slot;       // dev/ams/slot where it was last seen
+    std::chrono::steady_clock::time_point since;      // seen there, unchanged, since then
+    std::chrono::steady_clock::time_point last_try{}; // last create sent
+    int                                   tries{0};
+};
+std::map<std::string, AddState> s_add;
+std::set<std::string>           s_seen_in_store; // tags the Filament Manager held this session
+
 bool tag_differs(const std::string& tray_tag, const GUI::FilamentSpool& sp)
 {
     return GUI::FilamentSpool::is_valid_tag_uid(tray_tag) && GUI::FilamentSpool::is_valid_tag_uid(sp.tag_uid) && sp.tag_uid != tray_tag;
@@ -286,8 +301,12 @@ void learn_fila_links(MachineObject* obj)
         const auto inv = slot_inventory(dev_id, std::to_string(id.first), std::to_string(id.second));
         if (!inv || inv->spool_id.empty())
             return report(tray, "SpoolEase has no spool here");
-        if (const auto* linked = find_marked(*store, inv->spool_id))
+        if (const auto* linked = find_marked(*store, inv->spool_id)) {
+            if (tray.is_bbl && tag_differs(tray.uuid, *linked))
+                return report(tray, "linked by note (SpoolEase #" + inv->spool_id + " -> " + linked->spool_id +
+                                        "), but that Filament Manager spool's RFID tag is not the one in this tray; the note may be on the wrong spool");
             return report(tray, "linked by note (SpoolEase #" + inv->spool_id + " -> " + linked->spool_id + ")");
+        }
         // A clean read: the tray is done reading and reports a Bambu spool by its tag.
         if (!tray.is_bbl)
             return report(tray, "SpoolEase #" + inv->spool_id + " not linked; the AMS reports no Bambu tag");
@@ -484,6 +503,145 @@ void show_fila_link_dialog(wxWindow& parent)
         wxMessageBox(wxString::Format("%d link%s sent to the Bambu cloud. The Filament Manager shows them once the cloud accepts them.",
                                       written, written == 1 ? "" : "s"),
                      "SpoolEase", wxOK | wxICON_INFORMATION, &parent);
+}
+
+bool auto_add_enabled()
+{
+    auto* cfg = GUI::wxGetApp().app_config;
+    return !cfg || cfg->get("spoolease_fm_auto_add") != "0";
+}
+
+void set_auto_add_enabled(bool on)
+{
+    if (auto* cfg = GUI::wxGetApp().app_config)
+        cfg->set("spoolease_fm_auto_add", on ? "1" : "0");
+}
+
+void auto_add_lan_rfid_spools(MachineObject* obj)
+{
+    using clock = std::chrono::steady_clock;
+    if (!obj || !auto_add_enabled())
+        return;
+    auto* store = GUI::wxGetApp().fila_manager_store();
+    auto* disp  = GUI::wxGetApp().fila_manager_cloud_disp();
+    if (!store || !disp || disp->last_synced_at().empty() || disp->is_pulling())
+        return; // wait for a completed pull, so the store is the cloud's current list
+    auto fila = obj->GetFilaSystem();
+    if (!fila)
+        return;
+
+    for (const auto& id : store->all_spool_ids())
+        if (const auto* sp = store->get_spool(id); sp && GUI::FilamentSpool::is_valid_tag_uid(sp->tag_uid))
+            s_seen_in_store.insert(sp->tag_uid);
+
+    const std::string dev_id = obj->get_dev_id();
+    const auto        now    = clock::now();
+
+    // Bambu spools the AMS reports cleanly now, by uuid; a uuid in two slots is a shared-reader echo.
+    struct Seen
+    {
+        const DevAmsTray* tray;
+        std::string       ams_id, slot_id;
+        int               ams_type;
+    };
+    std::map<std::string, std::vector<Seen>> seen;
+    for (auto& [ams_id, ams] : fila->GetAmsList()) {
+        if (!ams || !ams->IsExist() || ams->GetAmsType() == DevAmsType::AMS_LITE)
+            continue;
+        for (auto& [slot_id, tray] : ams->GetTrays()) {
+            if (!tray || !tray->is_exists || tray->is_reading(obj) || !tray->is_tray_info_ready())
+                continue;
+            if (tray->tag_uid.size() != 16 || tray->tag_uid.substr(12, 2) != "01" || !GUI::FilamentSpool::is_valid_tag_uid(tray->uuid))
+                continue; // not a Bambu RFID spool
+            seen[tray->uuid].push_back({tray, ams_id, slot_id, static_cast<int>(ams->GetAmsType())});
+        }
+    }
+
+    for (auto& [uuid, where] : seen) {
+        const std::string label = slot_label(where.front().ams_id, where.front().slot_id);
+        if (store->find_by_tag_uid(uuid)) { // archived spools count too: the store keeps them
+            s_add.erase(uuid);
+            continue;
+        }
+        if (where.size() > 1) {
+            SPOOLEASE_LOG(info) << "SpoolEase: auto-add skipped for tray " << label << ": the same tag shows in another slot";
+            continue;
+        }
+        if (s_seen_in_store.count(uuid))
+            continue; // it was in the Filament Manager this session and is gone now: deleted by the user
+        const Seen&       w        = where.front();
+        const std::string slot_key = dev_id + "/" + w.ams_id + "/" + w.slot_id;
+        AddState&         st       = s_add[uuid];
+        if (st.slot != slot_key) {
+            st.slot  = slot_key;
+            st.since = now;
+            continue;
+        }
+        if (now - st.since < std::chrono::seconds(15))
+            continue; // must read the same in the same slot for a while
+        if (st.tries >= 3 || (st.tries > 0 && now - st.last_try < std::chrono::minutes(5)))
+            continue; // a create is in flight or failed; retry later, a few times at most
+
+        const DevAmsTray& tray = *w.tray;
+        const auto        inv  = slot_inventory(dev_id, w.ams_id, w.slot_id);
+        if (inv && !inv->spool_id.empty() && !inv->material_type.empty() && !same_material(inv->material_type, tray.m_fila_type)) {
+            if (st.tries == 0) {
+                SPOOLEASE_LOG(info) << "SpoolEase: auto-add skipped for tray " << label << ": SpoolEase has " << inv->material_type
+                                    << " there, the tag says " << tray.m_fila_type;
+                st.tries = 3;
+            }
+            continue;
+        }
+
+        GUI::FilamentSpool sp;
+        sp.tag_uid      = uuid;
+        sp.filament_id  = tray.setting_id;
+        sp.tray_id_name = tray.tray_id_name;
+        sp.material_type = tray.m_fila_type;
+        sp.series       = tray.sub_brands;
+        if (auto* bundle = GUI::wxGetApp().preset_bundle)
+            if (auto info = bundle->get_filament_by_filament_id(tray.setting_id))
+                sp.brand = info->vendor;
+        if (sp.brand.empty())
+            sp.brand = "Bambu Lab";
+        auto hex = [](std::string c) {
+            if (c.empty())
+                return c;
+            if (c[0] != '#')
+                c = "#" + c;
+            return c.substr(0, 9);
+        };
+        std::vector<std::string> cols = tray.cols.empty() ? std::vector<std::string>{tray.color} : tray.cols;
+        for (const auto& c : cols)
+            if (!c.empty())
+                sp.colors.push_back(hex(c));
+        sp.color_code = sp.colors.empty() ? std::string() : sp.colors.front();
+        sp.color_type = GUI::from_ams_color_type(tray.ctype, sp.colors.size());
+        if (sp.colors.size() <= 1)
+            sp.colors.clear();
+        if (auto* q = GUI::wxGetApp().get_filament_color_code_query(); q && !tray.setting_id.empty() && !sp.color_code.empty()) {
+            std::vector<wxString> hx;
+            for (const auto& c : cols)
+                hx.emplace_back(wxString::FromUTF8(hex(c)));
+            if (auto* ci = q->GetFilaInfo(wxString::FromUTF8(tray.setting_id), hx, sp.color_type))
+                sp.color_name = ci->GetFilaColorName().utf8_string();
+        }
+        try { sp.initial_weight = std::stoi(tray.weight); } catch (...) {}
+        sp.net_weight = tray.get_filament_remain_weight().value_or(0);
+        if (sp.initial_weight > 0 && sp.net_weight > 0)
+            sp.remain_percent = int(sp.net_weight * 100.0 / sp.initial_weight + 0.5);
+        sp.entry_method = "ams_sync";
+        // Link it to SpoolEase's spool in the same step when SpoolEase holds the same kind of spool there.
+        if (inv && !inv->spool_id.empty() && !find_marked(*store, inv->spool_id) && plain_brand(inv->brand) == "bambu" &&
+            likeness(*inv, sp) == Likeness::Same)
+            sp.note = mark_for(inv->spool_id);
+
+        ++st.tries;
+        st.last_try = now;
+        SPOOLEASE_LOG(info) << "SpoolEase: adding the Bambu spool in tray " << label << " to the Filament Manager (LAN mode"
+                            << (sp.note.empty() ? "" : ", linked to " + sp.note) << ", try " << st.tries << ")";
+        disp->enqueue_push_create(sp);
+    }
 }
 
 }} // namespace Slic3r::SpoolEase

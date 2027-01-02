@@ -860,6 +860,10 @@ wxMenu* create_config_menu(wxWindow& parent)
     menu->Bind(wxEVT_MENU, [&parent](wxCommandEvent&) { sync_custom_filaments(parent); }, sync_item->GetId());
     wxMenuItem* link_item = menu->Append(wxID_ANY, _L("Link Filament Manager Spools..."), _L("Link loaded SpoolEase spools to Bambu Filament Manager spools"));
     menu->Bind(wxEVT_MENU, [&parent](wxCommandEvent&) { show_fila_link_dialog(parent); }, link_item->GetId());
+    wxMenuItem* add_item = menu->AppendCheckItem(wxID_ANY, _L("Add Bambu Spools to Filament Manager (LAN mode)"),
+                                                 _L("Add Bambu RFID spools the AMS reads to the Bambu Filament Manager while the printer is in LAN mode"));
+    menu->Bind(wxEVT_MENU, [](wxCommandEvent& e) { set_auto_add_enabled(e.IsChecked()); }, add_item->GetId());
+    parent.Bind(wxEVT_UPDATE_UI, [](wxUpdateUIEvent& event) { event.Check(auto_add_enabled()); }, add_item->GetId());
     menu->AppendSeparator();
     wxMenuItem* dismiss_item = menu->Append(wxID_ANY, _L("Dismiss Error Status"), _L("Dismiss background SpoolEase error status"));
     menu->Bind(wxEVT_MENU, [](wxCommandEvent&) { dismiss_error_status(); }, dismiss_item->GetId());
