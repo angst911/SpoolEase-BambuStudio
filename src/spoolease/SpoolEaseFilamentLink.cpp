@@ -361,7 +361,7 @@ void show_fila_link_dialog(wxWindow& parent)
         std::string                      tray_tag; // the tray's spool uuid, when the AMS reports one
         std::vector<std::string>         candidates; // Filament Manager spool ids: look-alikes, same material, the rest
         size_t                           exact{0};
-        size_t                           near{0};
+        size_t                           same_material_end{0};
         wxChoice*                        choice{nullptr};
     };
     std::vector<Row> rows;
@@ -385,17 +385,17 @@ void show_fila_link_dialog(wxWindow& parent)
         r.slot     = s;
         r.tray_tag = s.tray_tag;
         // Every unlinked, unarchived spool is offered; the likeliest come first. The user decides.
-        std::vector<std::string> near, other;
+        std::vector<std::string> near_ids, other;
         for (const auto& id : store->all_spool_ids()) {
             const auto* sp = store->get_spool(id);
             if (!sp || taken.count(id) || sp->status == "archived")
                 continue;
             const Likeness l = likeness(s.inv, *sp);
-            (l == Likeness::Same ? r.candidates : l == Likeness::Near ? near : other).push_back(id);
+            (l == Likeness::Same ? r.candidates : l == Likeness::Near ? near_ids : other).push_back(id);
         }
         r.exact = r.candidates.size();
-        r.candidates.insert(r.candidates.end(), near.begin(), near.end());
-        r.near = r.candidates.size();
+        r.candidates.insert(r.candidates.end(), near_ids.begin(), near_ids.end());
+        r.same_material_end = r.candidates.size();
         r.candidates.insert(r.candidates.end(), other.begin(), other.end());
         rows.push_back(r);
     }
@@ -441,7 +441,7 @@ void show_fila_link_dialog(wxWindow& parent)
         items.Add(r.candidates.empty() ? "No unlinked spool in the Filament Manager" : "Don't link");
         for (size_t ci = 0; ci < r.candidates.size(); ++ci) {
             const auto* sp = store->get_spool(r.candidates[ci]);
-            std::string text = std::string(ci < r.exact ? "" : ci < r.near ? "(other brand/colour) " : "(other material) ") + sp->brand + " " + sp->material_type + (sp->series.empty() ? "" : " " + sp->series) + " " + sp->color_name;
+            std::string text = std::string(ci < r.exact ? "" : ci < r.same_material_end ? "(other brand/colour) " : "(other material) ") + sp->brand + " " + sp->material_type + (sp->series.empty() ? "" : " " + sp->series) + " " + sp->color_name;
             char buf[48];
             std::snprintf(buf, sizeof(buf), "  (%.0f g left)", sp->net_weight);
             text += buf;
