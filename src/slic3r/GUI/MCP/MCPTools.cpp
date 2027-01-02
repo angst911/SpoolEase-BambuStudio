@@ -2773,15 +2773,16 @@ json tool_cut_object(const json& args)
         for (const Conn& c : conns) {
             // Bambu Studio deepens a connector hole by height_tolerance and then shifts it by half of that along
             // the normal (less 0.05 mm for plugs and snaps). A dowel's hole is two-sided: pass 2*clearance and
-            // pre-shift it back so each half gets the clearance at its bottom. A plug's pocket is one-sided:
+            // pre-shift it back so each half gets the clearance at its bottom (plus 0.05 a side, as each half also
+            // reaches 0.05 past the cut face). A plug's pocket is one-sided:
             // pass clearance + 0.05 so the pocket ends up exactly clearance deeper than the peg.
             // A dowel's height is its whole length, centred on the plane (the Cut tool doubles its own half-length value).
             const bool dowel = c.a.type == CutConnectorType::Dowel;
             CutConnector cc(c.p - off, rot, float(c.d / 2.), float(c.h), float(c.c),
-                            float(dowel ? 2. * c.hc : c.hc + (c.hc > 0. ? 0.05 : 0.)), c.a);
+                            float(dowel ? 2. * c.hc + (c.hc > 0. ? 0.1 : 0.) : c.hc + (c.hc > 0. ? 0.05 : 0.)), c.a);
             if (dowel) {
                 ++dowels;
-                cc.pos -= normal * c.hc;
+                cc.pos -= normal * (0.5 * double(cc.height_tolerance));
             } else
                 cc.pos += normal * 0.5 * double(cc.height);
             obj->cut_connectors.push_back(cc);
@@ -3011,7 +3012,9 @@ json tool_add_text(const json& args)
                               "Undo takes two steps for a new text.",
                               "size is the font size: capital letters come out about 0.74 x size tall. The total thickness is "
                               "depth + embed_depth. Long text can run past the edge of the face; check the part's size.",
-                              "To print it in another colour: edit_part with filament (volume_index from get_object_settings)."});
+                              "The new text part gets filament 1 of its own, so it will not follow a later change of the object's filament. "
+                              "To print it in another colour, or to make it follow the object (filament 0): edit_part with filament "
+                              "(volume_index from get_object_settings)."});
     if (engrave)
         notes.push_back("Engraving: the text reaches " + std::to_string(tp.embed_depth).substr(0, 4) + " mm into the surface. Once it "
                         "is made, change its type to negative_volume with edit_part to cut it into the part.");
