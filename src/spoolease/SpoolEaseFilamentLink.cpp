@@ -914,7 +914,8 @@ struct InvPlan
     std::vector<const StoreSpool*>                                        add;     // nothing like it in the Filament Manager
     std::vector<std::pair<const StoreSpool*, std::vector<std::string>>>   check;   // unmarked look-alikes exist
     std::vector<std::string>                                              twice;   // SpoolEase ids on two entries
-    int linked{0}, empty{0}, deleted{0}, pending{0};
+    std::vector<const StoreSpool*>                                        deleted; // had an entry, the user deleted it
+    int linked{0}, empty{0}, stock{0}, pending{0};
 };
 
 std::mutex                                s_inv_mutex;
@@ -949,18 +950,28 @@ std::string join_ids(const std::set<std::string>& ids)
     return out;
 }
 
-// SpoolEase ids that have had a Filament Manager entry: an id here without an entry now was
-// deleted by the user, and is not added back. Kept in the app config, so it survives restarts.
+// SpoolEase ids that have had a Filament Manager entry in this Bambu account: an id here without an
+// entry now was deleted by the user, and is not added back. Kept in the app config per account, so
+// it survives restarts and a different account starts clean.
+std::string known_key()
+{
+    auto* agent = GUI::wxGetApp().getAgent();
+    const std::string user = agent ? agent->get_user_id() : std::string();
+    return user.empty() ? std::string() : "spoolease_fm_known_ids_" + plain_name(user);
+}
+
 std::set<std::string> known_ids()
 {
-    auto* cfg = GUI::wxGetApp().app_config;
-    return cfg ? split_ids(cfg->get("spoolease_fm_known_ids")) : std::set<std::string>{};
+    auto*             cfg = GUI::wxGetApp().app_config;
+    const std::string key = known_key();
+    return cfg && !key.empty() ? split_ids(cfg->get(key)) : std::set<std::string>{};
 }
 
 void save_known_ids(const std::set<std::string>& ids)
 {
-    if (auto* cfg = GUI::wxGetApp().app_config)
-        cfg->set("spoolease_fm_known_ids", join_ids(ids));
+    const std::string key = known_key();
+    if (auto* cfg = GUI::wxGetApp().app_config; cfg && !key.empty())
+        cfg->set(key, join_ids(ids));
 }
 
 InvPlan make_inv_plan(const std::vector<StoreSpool>& inv, const GUI::wgtFilaManagerStore& store)
@@ -968,6 +979,13 @@ InvPlan make_inv_plan(const std::vector<StoreSpool>& inv, const GUI::wgtFilaMana
     InvPlan plan;
     std::set<std::string> known = known_ids();
     const size_t          known_before = known.size();
+    // Only trust "missing means deleted" when the pull looks whole: most known ids still have their
+    // entry. An empty or partial reply would otherwise make everything look deleted.
+    size_t known_present = 0;
+    for (const auto& id : known)
+        if (count_marked(store, id) > 0)
+            ++known_present;
+    const bool trust_missing = known.empty() || known_present * 2 >= known.size();
     std::set<std::string> taken;
     for (const auto& id : store.all_spool_ids())
         if (const auto* sp = store.get_spool(id); sp && !marked_id(sp->note).empty())
@@ -987,8 +1005,13 @@ InvPlan make_inv_plan(const std::vector<StoreSpool>& inv, const GUI::wgtFilaMana
             ++plan.empty;
             continue;
         }
+        if (!s.weighed()) {
+            ++plan.stock; // stock SpoolEase has never weighed: not added (Matt, 2027-01-02)
+            continue;
+        }
         if (known.count(s.id)) {
-            ++plan.deleted;
+            if (trust_missing)
+                plan.deleted.push_back(&s);
             continue;
         }
         if (auto it = s_inv_pending.find(s.id); it != s_inv_pending.end() && now - it->second < std::chrono::minutes(10)) {
@@ -1028,9 +1051,7 @@ bool send_create(const StoreSpool& s)
 std::string spool_text(const StoreSpool& s)
 {
     std::string t = "#" + s.id + "  " + s.brand + " " + s.type + (s.subtype.empty() ? "" : " " + s.subtype) + " " + s.color_name;
-    t += s.weighed() ? "  (" + std::to_string(s.net()) + " g)" : "  (unopened, " + std::to_string(s.total) + " g)";
-    if (s.count > 1)
-        t += "  [SpoolEase stock count " + std::to_string(s.count) + "; one entry is added]";
+    t += "  (" + std::to_string(s.net()) + " g)";
     return t;
 }
 
@@ -1045,8 +1066,9 @@ bool show_inventory_dialog(wxWindow* parent, const InvPlan& plan, bool first_run
     auto* top = new wxBoxSizer(wxVERTICAL);
     std::string intro = std::to_string(plan.add.size()) + " SpoolEase spool" + (plan.add.size() == 1 ? "" : "s") +
                         " to add to the Filament Manager, " + std::to_string(plan.check.size()) + " with a possible match to check. " +
-                        std::to_string(plan.linked) + " already linked, " + std::to_string(plan.empty) + " empty (skipped), " +
-                        std::to_string(plan.deleted) + " deleted from the Filament Manager earlier (not added back).";
+                        std::to_string(plan.linked) + " already linked, " + std::to_string(plan.empty) + " empty and " +
+                        std::to_string(plan.stock) + " unopened stock (not added), " + std::to_string(plan.deleted.size()) +
+                        " deleted from the Filament Manager earlier (not added back unless ticked below).";
     if (first_run)
         intro += "\n\nAfter you press Add, new SpoolEase spools are added automatically. Turn this off in the SpoolEase menu.";
     if (!plan.twice.empty()) {
@@ -1066,6 +1088,12 @@ bool show_inventory_dialog(wxWindow* parent, const InvPlan& plan, bool first_run
     for (const auto* s : plan.add) {
         auto* cb = new wxCheckBox(scroll, wxID_ANY, wxString::FromUTF8("Add " + spool_text(*s)));
         cb->SetValue(true);
+        col->Add(cb, 0, wxBOTTOM, dlg.FromDIP(4));
+        adds.push_back({s, cb});
+    }
+    for (const auto* s : plan.deleted) {
+        auto* cb = new wxCheckBox(scroll, wxID_ANY, wxString::FromUTF8("Add again (deleted earlier) " + spool_text(*s)));
+        cb->SetValue(false);
         col->Add(cb, 0, wxBOTTOM, dlg.FromDIP(4));
         adds.push_back({s, cb});
     }
@@ -1183,11 +1211,11 @@ public:
             return;
         if (m_step == 0) {
             const InvPlan plan = make_inv_plan(inv, *store);
-            if (plan.add.empty() && !(m_manual && (!plan.check.empty() || !plan.twice.empty()))) {
+            if (plan.add.empty() && !(m_manual && (!plan.check.empty() || !plan.twice.empty() || !plan.deleted.empty()))) {
                 if (m_manual) {
                     m_manual = false;
-                    wxMessageBox(wxString::Format("Every SpoolEase spool is in the Filament Manager (%d linked, %d empty skipped, %d deleted there earlier).",
-                                                  plan.linked, plan.empty, plan.deleted),
+                    wxMessageBox(wxString::Format("Every opened SpoolEase spool is in the Filament Manager (%d linked, %d empty and %d unopened stock not added, %d deleted there earlier).",
+                                                  plan.linked, plan.empty, plan.stock, int(plan.deleted.size())),
                                  "SpoolEase", wxOK | wxICON_INFORMATION);
                 }
                 return;
