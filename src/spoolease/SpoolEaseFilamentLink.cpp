@@ -85,13 +85,33 @@ std::string plain_colour(const std::string& colour)
     return c;
 }
 
-// "PLA", "PLA+" and "PLA Plus" are one material family; the series/subtype carries the rest.
-std::string plain_material(const std::string& material)
+// The words of a name, lower case, split at anything that is not a letter or digit.
+std::vector<std::string> words(const std::string& text)
 {
-    std::string m = plain_name(material);
-    if (m.size() > 6 && m.compare(m.size() - 4, 4, "plus") == 0)
-        m.erase(m.size() - 4);
-    return m;
+    std::vector<std::string> out(1);
+    for (unsigned char c : text) {
+        if (std::isalnum(c))
+            out.back().push_back(char(std::tolower(c)));
+        else if (!out.back().empty())
+            out.emplace_back();
+    }
+    if (out.back().empty())
+        out.pop_back();
+    return out;
+}
+
+// Same material family. The Filament Manager often stores the series in its material field
+// ("PLA Basic", "PLA+ 2.0", "SUNLU PLA+ 2.0") where SpoolEase says "PLA", so the family matches
+// when either name, read as words, contains the other's first word ("plus" counts as "+").
+bool same_material(const std::string& a, const std::string& b)
+{
+    const auto wa = words(a), wb = words(b);
+    if (wa.empty() || wb.empty())
+        return wa.empty() && wb.empty();
+    auto has = [](const std::vector<std::string>& ws, const std::string& w) {
+        return std::find(ws.begin(), ws.end(), w) != ws.end();
+    };
+    return has(wb, wa.front()) || has(wa, wb.front());
 }
 
 enum class Likeness { Other, Near, Same };
@@ -100,7 +120,7 @@ enum class Likeness { Other, Near, Same };
 // colour agree (where both give them), Near when only the material does, Other otherwise.
 Likeness likeness(const SlotInventory& inv, const GUI::FilamentSpool& sp)
 {
-    if (plain_material(inv.material_type) != plain_material(sp.material_type))
+    if (!same_material(inv.material_type, sp.material_type))
         return Likeness::Other;
     const bool brand_ok  = inv.brand.empty() || sp.brand.empty() || plain_brand(inv.brand) == plain_brand(sp.brand);
     const bool colour_ok = inv.color_name.empty() || sp.color_name.empty() || plain_colour(inv.color_name) == plain_colour(sp.color_name);
@@ -148,6 +168,7 @@ struct LoadedSlot
     std::string   ams_id;
     std::string   slot_id;
     std::string   label;
+    std::string   tray_tag; // spool uuid the AMS reports, when valid
     SlotInventory inv; // spool_id empty: SpoolEase has no spool for this tray
 };
 
@@ -189,6 +210,8 @@ std::vector<LoadedSlot> loaded_slots(MachineObject* obj)
         s.ams_id   = std::to_string(id.first);
         s.slot_id  = std::to_string(id.second);
         s.label    = slot_label(s.ams_id, s.slot_id);
+        if (tray.is_bbl && GUI::FilamentSpool::is_valid_tag_uid(tray.uuid))
+            s.tray_tag = tray.uuid;
         if (const auto inv = slot_inventory(s.dev_id, s.ams_id, s.slot_id))
             s.inv = *inv;
         out.push_back(s);
@@ -207,6 +230,12 @@ std::vector<LoadedSlot> loaded_slots(MachineObject* obj)
 
 std::map<std::string, std::chrono::steady_clock::time_point> s_last_learn;
 std::set<std::string> s_learned; // Filament Manager spool ids marked this session
+std::map<std::string, std::string> s_last_reason; // per tray: the last link reason logged
+
+bool tag_differs(const std::string& tray_tag, const GUI::FilamentSpool& sp)
+{
+    return GUI::FilamentSpool::is_valid_tag_uid(tray_tag) && GUI::FilamentSpool::is_valid_tag_uid(sp.tag_uid) && sp.tag_uid != tray_tag;
+}
 
 } // namespace
 
@@ -240,27 +269,44 @@ void learn_fila_links(MachineObject* obj)
     if (!fila)
         return;
 
+    // Why each tray was or wasn't linked, logged when it changes. Never logs the tag itself.
+    auto report = [&](const DevAmsTray& tray, const std::string& why) {
+        const DevAmsSlotId id  = tray.get_ams_slot_id();
+        std::string&       old = s_last_reason[dev_id + "/" + std::to_string(id.first) + "/" + std::to_string(id.second)];
+        if (old != why) {
+            old = why;
+            SPOOLEASE_LOG(info) << "SpoolEase: Filament Manager link, tray " << slot_label(std::to_string(id.first), std::to_string(id.second))
+                                << ": " << why;
+        }
+    };
     auto consider = [&](const DevAmsTray& tray) {
-        // A clean read: the tray is present, done reading, and reports a Bambu spool by its tag.
-        if (!tray.is_exists || !tray.is_bbl || tray.is_reading(obj) || !GUI::FilamentSpool::is_valid_tag_uid(tray.uuid))
+        if (!tray.is_exists)
             return;
         const DevAmsSlotId id = tray.get_ams_slot_id();
         const auto inv = slot_inventory(dev_id, std::to_string(id.first), std::to_string(id.second));
         if (!inv || inv->spool_id.empty())
-            return;
+            return report(tray, "SpoolEase has no spool here");
+        if (const auto* linked = find_marked(*store, inv->spool_id))
+            return report(tray, "linked by note (SpoolEase #" + inv->spool_id + " -> " + linked->spool_id + ")");
+        // A clean read: the tray is done reading and reports a Bambu spool by its tag.
+        if (!tray.is_bbl)
+            return report(tray, "SpoolEase #" + inv->spool_id + " not linked; the AMS reports no Bambu tag");
+        if (tray.is_reading(obj))
+            return report(tray, "SpoolEase #" + inv->spool_id + " not linked; the AMS is reading");
+        if (!GUI::FilamentSpool::is_valid_tag_uid(tray.uuid))
+            return report(tray, "SpoolEase #" + inv->spool_id + " not linked; the AMS gives no spool uuid");
         const GUI::FilamentSpool* tagged = store->find_by_tag_uid(tray.uuid);
-        if (!tagged || s_learned.count(tagged->spool_id))
+        if (!tagged)
+            return report(tray, "SpoolEase #" + inv->spool_id + " not linked; no Filament Manager spool has this tray's tag");
+        if (s_learned.count(tagged->spool_id))
             return;
         if (!marked_id(tagged->note).empty())
-            return; // linked already (to this spool or, deliberately, to another)
-        if (find_marked(*store, inv->spool_id))
-            return; // SpoolEase's spool is linked to some other Filament Manager spool
+            return report(tray, "the Filament Manager spool with this tag is linked to SpoolEase #" + marked_id(tagged->note));
         // The AMS 2 Pro shares one reader between slots and can report a neighbour's tag; only
         // learn when SpoolEase's record of the slot is the same filament as the tag says.
-        if (!looks_alike(*inv, *tagged) || plain_brand(inv->brand) != "bambu")
-            return;
-        if (plain_name(tray.m_fila_type) != plain_name(tagged->material_type))
-            return;
+        if (!looks_alike(*inv, *tagged) || plain_brand(inv->brand) != "bambu" || !same_material(tray.m_fila_type, tagged->material_type))
+            return report(tray, "SpoolEase #" + inv->spool_id + " not linked; the tagged Filament Manager spool " + tagged->spool_id +
+                                    " does not look like it");
         if (write_mark(*tagged, inv->spool_id, "Bambu tag read in the AMS"))
             s_learned.insert(tagged->spool_id);
     };
@@ -293,6 +339,7 @@ void show_fila_link_dialog(wxWindow& parent)
     struct Row
     {
         LoadedSlot                       slot;
+        std::string                      tray_tag; // the tray's spool uuid, when the AMS reports one
         std::vector<std::string>         candidates; // Filament Manager spool ids: look-alikes, same material, the rest
         size_t                           exact{0};
         size_t                           near{0};
@@ -316,7 +363,8 @@ void show_fila_link_dialog(wxWindow& parent)
             continue;
         }
         Row r;
-        r.slot = s;
+        r.slot     = s;
+        r.tray_tag = s.tray_tag;
         // Every unlinked, unarchived spool is offered; the likeliest come first. The user decides.
         std::vector<std::string> near, other;
         for (const auto& id : store->all_spool_ids()) {
@@ -378,6 +426,8 @@ void show_fila_link_dialog(wxWindow& parent)
             char buf[48];
             std::snprintf(buf, sizeof(buf), "  (%.0f g left)", sp->net_weight);
             text += buf;
+            if (tag_differs(r.tray_tag, *sp))
+                text += "  [RFID tag differs from the spool in the tray]";
             if (!sp->note.empty())
                 text += "  note: " + sp->note.substr(0, 40);
             items.Add(wxString::FromUTF8(text));
@@ -398,6 +448,22 @@ void show_fila_link_dialog(wxWindow& parent)
     dlg.CentreOnParent();
 
     if (dlg.ShowModal() != wxID_OK)
+        return;
+
+    // A Filament Manager spool whose RFID tag is not the one in the tray is most likely another
+    // spool of the same filament (an empty one, say); ask before linking it.
+    std::string differing;
+    for (const auto& r : rows) {
+        const int sel = r.choice ? r.choice->GetSelection() : 0;
+        if (sel > 0 && sel <= int(r.candidates.size()))
+            if (const auto* sp = store->get_spool(r.candidates[sel - 1]); sp && tag_differs(r.tray_tag, *sp))
+                differing += (differing.empty() ? "" : ", ") + r.slot.label;
+    }
+    if (!differing.empty() &&
+        wxMessageBox(wxString::FromUTF8("The Filament Manager spool picked for " + differing +
+                                        " has a different RFID tag from the spool the AMS reads in that tray, so it may be another "
+                                        "spool of the same filament. Link anyway?"),
+                     "SpoolEase", wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, &parent) != wxYES)
         return;
 
     std::set<std::string> used;
