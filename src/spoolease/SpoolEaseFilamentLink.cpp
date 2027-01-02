@@ -593,6 +593,22 @@ void auto_add_lan_rfid_spools(MachineObject* obj)
             continue;
         }
 
+        // SpoolEase's spool here already has a Filament Manager entry (linked by note, perhaps created
+        // without an RFID by the OrcaSlicer plugin): never add a second one.
+        if (inv && !inv->spool_id.empty()) {
+            if (const auto* linked = find_marked(*store, inv->spool_id)) {
+                if (st.tries == 0) {
+                    const bool other_tag = GUI::FilamentSpool::is_valid_tag_uid(linked->tag_uid);
+                    SPOOLEASE_LOG(info) << "SpoolEase: auto-add skipped for tray " << label << ": SpoolEase #" << inv->spool_id
+                                        << " is linked to Filament Manager spool " << linked->spool_id
+                                        << (other_tag ? ", whose RFID tag is another spool's; the note may be on the wrong spool"
+                                                      : ", which has no RFID tag");
+                    st.tries = 3;
+                }
+                continue;
+            }
+        }
+
         GUI::FilamentSpool sp;
         sp.tag_uid      = uuid;
         sp.filament_id  = tray.setting_id;
