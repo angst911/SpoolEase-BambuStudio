@@ -848,6 +848,28 @@ json tool_list_presets(const json& args)
     return res;
 }
 
+// Puts a filament preset in a slot the way the sidebar's own filament box does: on a single-filament
+// plate the Filament tab's selection is the slot's preset (selecting only the slot gets undone by the
+// next sync), on a multi-filament plate the slot box and the plater config are refreshed.
+bool apply_filament_slot(size_t idx, const std::string& name)
+{
+    PresetBundle&     bundle = *wxGetApp().preset_bundle;
+    const std::string old    = bundle.filament_presets[idx];
+    bundle.set_filament_preset(idx, name);
+    if (!plater()->on_filament_change(idx)) {
+        bundle.set_filament_preset(idx, old);
+        plater()->on_filament_change(idx);
+        return false;
+    }
+    if (plater()->sidebar().is_multifilament()) {
+        plater()->sidebar().update_presets(Preset::TYPE_FILAMENT);
+        plater()->on_config_change(bundle.full_config());
+    } else if (Tab* tab = wxGetApp().get_tab(Preset::TYPE_FILAMENT)) {
+        tab->select_preset(name);
+    }
+    return bundle.filament_presets[idx] == name;
+}
+
 json tool_select_preset(const json& args)
 {
     std::string type, name;
@@ -871,12 +893,9 @@ json tool_select_preset(const json& args)
             return error("filament_slot must be 1 to " + std::to_string(bundle.filament_presets.size()) + ".");
         const size_t      idx = size_t(slot - 1);
         const std::string old = bundle.filament_presets[idx];
-        bundle.set_filament_preset(idx, name);
-        if (!plater()->on_filament_change(idx)) {
-            bundle.set_filament_preset(idx, old);
-            plater()->on_filament_change(idx);
-            return error("Bambu Studio refused the filament for slot " + std::to_string(slot) + "; it is still '" + old + "'.");
-        }
+        if (!apply_filament_slot(idx, name))
+            return error("Bambu Studio refused the filament for slot " + std::to_string(slot) + "; it is '" +
+                         bundle.filament_presets[idx] + "'.");
     } else {
         Tab* tab = wxGetApp().get_tab(type == "printer" ? Preset::TYPE_PRINTER : Preset::TYPE_PRINT);
         if (!tab)
@@ -1478,6 +1497,10 @@ json part_json(const ModelObject* obj, size_t i, int inst)
         p["on_instance"] = inst;
     if (!v->config.get().keys().empty())
         p["setting_overrides"] = v->config.get().keys().size();
+    if (v->is_model_part() || v->is_modifier()) {
+        const ConfigOption* e = v->config.option("extruder");
+        p["filament"] = e && e->getInt() > 0 ? e->getInt() : 0; // 0: follows the object's filament
+    }
     return p;
 }
 
@@ -2935,6 +2958,9 @@ json tool_add_text(const json& args)
     const int   obj_idx = resolve_object(args, err);
     if (obj_idx < 0)
         return error(err);
+    if (plater()->model().objects[obj_idx]->is_cut())
+        return error("Text cannot be added to a cut object over MCP (its parts can't be edited afterwards). Add the text "
+                     "before cutting, or use Bambu Studio's Text tool on the cut piece.");
     GLGizmoText::McpTextParams tp;
     if (!arg_string(args, "text", tp.text) || tp.text.empty())
         return error("text is required (use \\n for a new line).");
@@ -3187,9 +3213,12 @@ json tool_set_filament_params(const json& args)
     if (action != "preview" && action != "save" && action != "save_as")
         return error("action must be preview (default), save (overwrite this user preset) or save_as (a new user preset).");
     std::string save_name = target->name;
-    if (action == "save_as") {
-        if (!arg_string(args, "new_name", save_name) || save_name.empty())
-            return error("save_as needs new_name.");
+    std::string new_name;
+    arg_string(args, "new_name", new_name);
+    if (action == "save_as" && new_name.empty())
+        return error("save_as needs new_name (give the same new_name in the preview, so its token matches).");
+    if (!new_name.empty() && action != "save") {
+        save_name = new_name; // a preview with new_name is the preview of that save_as
         if (const Preset* existing = coll.find_preset(save_name, false, true); existing && existing->name == save_name)
             return error("A filament preset named '" + save_name + "' already exists; pick another name, or edit that one with action save.");
     } else if (action == "save" && !target->is_user()) {
@@ -3338,9 +3367,12 @@ json tool_set_filament_params(const json& args)
 
     if (action == "preview") {
         res["confirm_token"] = token;
-        res["note"] = "Nothing was saved. Show these changes to the user; if they agree, call again with the same changes, "
-                      "action save (overwrite '" + target->name + "', allowed for user presets only) or save_as with new_name, "
-                      "and confirm_token.";
+        res["note"] = new_name.empty()
+            ? "Nothing was saved. Show these changes to the user; if they agree, call again with the same changes, action save "
+              "(overwrite '" + target->name + "', allowed for user presets only) and confirm_token. To save as a new preset "
+              "instead, preview again with new_name, then save_as with that new_name and the token."
+            : "Nothing was saved. Show these changes to the user; if they agree, call again with the same changes, action "
+              "save_as, new_name '" + new_name + "' and confirm_token.";
         return res;
     }
 
@@ -3376,17 +3408,8 @@ json tool_set_filament_params(const json& args)
     }
 
     json reassigned = json::array();
-    if (action == "save_as" && slot > 0 && arg_bool(args, "use_in_slot", true)) {
-        const size_t idx = size_t(slot - 1);
-        const std::string old = bundle.filament_presets[idx];
-        bundle.set_filament_preset(idx, save_name);
-        if (plater()->on_filament_change(idx))
-            reassigned.push_back(slot);
-        else {
-            bundle.set_filament_preset(idx, old);
-            plater()->on_filament_change(idx);
-        }
-    }
+    if (action == "save_as" && slot > 0 && arg_bool(args, "use_in_slot", true) && apply_filament_slot(size_t(slot - 1), save_name))
+        reassigned.push_back(slot);
     // Slots using the preset pick up the saved values.
     for (size_t i = 0; i < bundle.filament_presets.size(); ++i)
         if (bundle.filament_presets[i] == save_name && !(reassigned.size() && int(i + 1) == slot))
@@ -3681,8 +3704,8 @@ void append_tool_definitions(json& tools)
                                "replace: [{key, find, with}] fixes part of a G-code or notes text. action preview (default) saves "
                                "nothing and returns the changes and a confirm_token; show them to the user. If they agree, call "
                                "again with the same changes, the token and action save (overwrites the preset; user presets only, "
-                               "never Bambu's system presets) or save_as with new_name (a new user preset, then used in filament_slot "
-                               "unless use_in_slot is false). Refused while the Filament tab has unsaved edits.",
+                               "never Bambu's system presets). For save_as (a new user preset, then used in filament_slot unless "
+                               "use_in_slot is false), give new_name in the preview too: the token covers the name. Refused while the Filament tab has unsaved edits.",
         schema({{"filament_slot", {{"type", "integer"}, {"minimum", 1}}}, {"name", {{"type", "string"}}},
                 {"params", {{"type", "object"}}},
                 {"replace", {{"type", "array"}, {"items", {{"type", "object"},
